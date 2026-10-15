@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"math"
 	"net/http"
@@ -85,22 +86,28 @@ func reportFanoutSubRequest(ctx context.Context, group, modelName string, channe
 	}
 	if err != nil {
 		monitor.Emit(channelId, false)
-		// Fan-out sub-requests carry the same health meaning as a full
-		// relay: classify the failure so stream cuts and rate limits are
-		// attributed to the right signal rather than lumped in as generic
-		// server errors.
+		// Fan-out sub-requests carry the same health meaning as a full relay:
+		// a failure counts against the channel and can escalate to auto-disable.
 		kind, scoring := model.ClassifyRelayError(statusOfFanoutError(err), "", err.Error(), false)
 		if !scoring {
 			kind = model.OutcomeClientError
 		}
 		model.RecordChannelObservation(channelId, model.ChannelObservation{Kind: kind})
+		if !scoring {
+			return
+		}
+		threshold := config.ChannelDisableAfterFailures
+		if threshold > 0 && model.GetConsecutiveChannelFailures(channelId) >= threshold {
+			monitor.DisableChannel(channelId, "",
+				fmt.Sprintf("failed %d fan-out sub-requests in a row", threshold))
+			return
+		}
 		backoff := fanoutBackoffDuration(channelId)
 		_ = model.SuspendAbility(ctx, group, modelName, channelId, backoff)
 		return
 	}
 	monitor.Emit(channelId, true)
-	model.RecordChannelObservation(channelId, model.ChannelObservation{Kind: model.OutcomeSuccess})
-	model.ResetConsecutiveChannelFailures(channelId)
+	model.RecordChannelSuccess(channelId)
 }
 
 // upstreamStatusPattern extracts the HTTP status from the error text the

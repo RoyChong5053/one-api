@@ -914,13 +914,6 @@ func calculateBackoffDuration(channelId int, isAuthOrQuota bool) time.Duration {
 func processChannelRelayError(ctx context.Context, params processChannelRelayErrorParams) {
 	// Always use a local logger variable
 	lg := gmw.GetLogger(ctx)
-	// Cost-class policy: free and local channels are not managed like a paid
-	// fleet. Failures still trigger per-request fallback, but only a paid
-	// channel is auto-disabled for rate limits or stream cuts.
-	policy := dbmodel.PolicyFor("")
-	if ch, err := dbmodel.GetChannelById(params.ChannelId, false); err == nil && ch != nil {
-		policy = ch.Policy()
-	}
 	isUserError := isUserOriginatedRelayError(&params.Err)
 
 	// Downgrade to WARN for client-side cancellations/timeouts and user-originated errors
@@ -938,6 +931,7 @@ func processChannelRelayError(ctx context.Context, params processChannelRelayErr
 		)
 	}
 
+	// Failures one-api itself caused are never the channel's fault.
 	if isInternalInfraError(params.Err.RawError) {
 		lg.Debug("internal infrastructure failure detected, skipping channel suspension",
 			appendRelayFailureFields(params, zap.Error(params.Err.RawError))...,
@@ -945,7 +939,6 @@ func processChannelRelayError(ctx context.Context, params processChannelRelayErr
 		monitor.Emit(params.ChannelId, false)
 		return
 	}
-
 	if isAdaptorInternalError(&params.Err) {
 		lg.Info("internal adaptor error, skipping channel suspension",
 			appendRelayFailureFields(params, zap.Error(params.Err.RawError))...,
@@ -954,205 +947,85 @@ func processChannelRelayError(ctx context.Context, params processChannelRelayErr
 		return
 	}
 
-	if isUserError {
-		lg.Warn("user-originated request error, skipping channel suspension",
+	// A cancellation is the client walking away; it says nothing about the
+	// upstream. A deadline, by contrast, is the upstream going silent (a black
+	// hole) and is handled as a hard failure below.
+	clientCanceled := params.Err.RawError != nil &&
+		errors.Is(params.Err.RawError, context.Canceled) &&
+		!errors.Is(params.Err.RawError, context.DeadlineExceeded)
+	if clientCanceled {
+		monitor.Emit(params.ChannelId, false)
+		return
+	}
+	hardDown := params.Err.StatusCode == http.StatusRequestTimeout ||
+		(params.Err.RawError != nil && errors.Is(params.Err.RawError, context.DeadlineExceeded))
+
+	// Caller-side request faults (400/413, malformed tool calls, the caller's
+	// own quota) are not channel faults. isUserOriginatedRelayError treats a
+	// deadline as caller-side, so skip that verdict for hard-down timeouts.
+	if !hardDown && (isUserError || params.Err.StatusCode == http.StatusBadRequest) {
+		lg.Info("caller-side request error, not disabling the channel",
 			appendRelayFailureFields(params, zap.Error(params.Err.RawError))...,
 		)
 		monitor.Emit(params.ChannelId, false)
 		return
 	}
-
-	// Handle 400 errors differently - they are client request issues, not channel problems
-	if params.Err.StatusCode == http.StatusBadRequest {
-		// For 400 errors, log but don't disable channel or suspend abilities
-		// These are typically schema validation errors or malformed requests
-		lg.Info("client request error (400) for channel - not disabling channel as this is not a channel issue",
-			appendRelayFailureFields(params, zap.Error(params.Err.RawError))...,
-		)
-		// Still emit failure for monitoring purposes, but don't disable the channel
-		monitor.Emit(params.ChannelId, false)
-		return
-	}
-
-	if params.Err.StatusCode == http.StatusTooManyRequests {
-		backoff := calculateBackoffDuration(params.ChannelId, false)
-		// Free tiers cap the 429 cooldown: a 429 costs no quota, so staying
-		// parked for the full paid backoff only delays claiming free quota.
-		if policy.RateLimitSuspendCap > 0 && backoff > policy.RateLimitSuspendCap {
-			backoff = policy.RateLimitSuspendCap
-		}
-		if policy.SuspendOnRateLimit {
-			lg.Error("ability suspended due to rate limit (429)",
-				appendRelayFailureFields(params,
-					zap.Error(params.Err.RawError),
-					zap.String("suspension_rationale", "upstream rate limit exceeded; suspending ability to allow cooldown"),
-					zap.Duration("suspension_duration", backoff),
-				)...,
-			)
-			if suspendErr := dbmodel.SuspendAbility(ctx,
-				params.Group, params.OriginalModel, params.ChannelId,
-				backoff); suspendErr != nil {
-				lg.Error("failed to suspend ability for channel",
-					appendRelayFailureFields(params,
-						zap.Error(errors.Wrap(suspendErr, "suspend ability failed")),
-					)...,
-				)
-			}
-		}
-
-		// Escalate to channel-level auto-disable after repeated 429s.
-		// The failure observation was already recorded by the caller before this,
-		// so consecutiveFailures reflects the incremented count.
-		// This preserves per-request retry (other channels are tried) while ensuring
-		// a persistently rate-limited channel is eventually taken out of rotation.
-		// Recovery is handled by the health engine, which requires repeated clean
-		// probes rather than a single passing test.
-		//
-		// Free and local channels never take this path: for a free tier a 429
-		// means "quota exhausted, come back later", not "broken", and disabling
-		// it would route it into a recovery test that spends the very quota that
-		// has not reset yet.
-		if policy.DisableOnRateLimit {
-			consecutiveFailures := dbmodel.GetConsecutiveChannelFailures(params.ChannelId)
-			if consecutiveFailures >= 3 {
-				lg.Error("channel disabled due to repeated rate limit (429)",
-					appendRelayFailureFields(params,
-						zap.Int("consecutive_failures", consecutiveFailures),
-						zap.String("disable_rationale", "repeated 429 errors indicate persistent quota exhaustion; channel automatically disabled"),
-					)...,
-				)
-				monitor.DisableChannel(params.ChannelId, params.ChannelName,
-					fmt.Sprintf("rate limited after %d consecutive failures", consecutiveFailures))
-			}
-		}
-
-		monitor.Emit(params.ChannelId, false)
-		return
-	}
-
-	// context cancel or deadline exceeded - likely user aborted or timeout.
-	// Detect via status or RawError classification; avoid suspending/disabling.
-	if params.Err.StatusCode == http.StatusRequestTimeout || (params.Err.RawError != nil && (errors.Is(params.Err.RawError, context.Canceled) || errors.Is(params.Err.RawError, context.DeadlineExceeded))) {
-		monitor.Emit(params.ChannelId, false)
-		return
-	}
-
-	// 413 capacity issues: do not suspend; rely on retry selection to seek larger max_tokens
 	if params.Err.StatusCode == http.StatusRequestEntityTooLarge {
+		// Capacity issue: retry selection seeks a channel with larger max_tokens.
 		monitor.Emit(params.ChannelId, false)
 		return
 	}
 
-	// 5xx or network-type server errors -> conditionally suspend ability
-	// If upstream explicitly suggests retry, do NOT suspend - the service is healthy but had a one-off issue
-	if params.Err.StatusCode >= 500 && params.Err.StatusCode <= 599 {
-		if upstreamSuggestsRetry(&params.Err) {
-			lg.Debug("upstream suggests retry for 5xx error, skipping ability suspension",
-				appendRelayFailureFields(params,
-					zap.Error(params.Err.RawError),
-					zap.String("skip_rationale", "upstream error message suggests retry; treating as transient one-off issue"),
-				)...,
-			)
-			monitor.Emit(params.ChannelId, false)
-			return
-		}
-
-		backoff := calculateBackoffDuration(params.ChannelId, false)
-		// Local channels do not park the ability on a 5xx: a self-hosted server
-		// that errors on one request should fall back per-request and be tried
-		// again next time, not locked out for an exponentially growing window.
-		if policy.SuspendOnServerError {
-			lg.Error("ability suspended due to server error (5xx)",
-				appendRelayFailureFields(params,
-					zap.Error(params.Err.RawError),
-					zap.String("suspension_rationale", "upstream server error; suspending ability to allow recovery"),
-					zap.Duration("suspension_duration", backoff),
-				)...,
-			)
-			if suspendErr := dbmodel.SuspendAbility(ctx, params.Group, params.OriginalModel, params.ChannelId, backoff); suspendErr != nil {
-				lg.Error("failed to suspend ability for 5xx",
-					appendRelayFailureFields(params,
-						zap.Error(errors.Wrap(suspendErr, "suspend ability failed")),
-					)...,
-				)
-			}
-		} else {
-			lg.Debug("5xx not suspending ability for this cost class",
-				appendRelayFailureFields(params, zap.Duration("would_suspend_for", backoff))...,
-			)
-		}
-
-		// Repeated provider-side stream cuts indicate a persistently unreliable
-		// channel for streaming/agent traffic. Auto-disable it so channel
-		// selection routes around it; the periodic auto_disabled channel test
-		// re-enables it once it passes. Other 5xx errors stay transient (suspend
-		// only) to avoid disabling healthy channels on one-off upstream blips.
-		if policy.DisableOnStreamCut && isStreamCutRelayError(&params.Err) && config.StreamCutDisableThreshold > 0 {
-			consecutiveFailures := dbmodel.GetConsecutiveChannelFailures(params.ChannelId)
-			if consecutiveFailures >= config.StreamCutDisableThreshold {
-				lg.Error("channel disabled due to repeated upstream stream cuts",
-					appendRelayFailureFields(params,
-						zap.Int("consecutive_failures", consecutiveFailures),
-						zap.Int("disable_threshold", config.StreamCutDisableThreshold),
-						zap.String("disable_rationale", "repeated stream cuts indicate an unreliable streaming channel"),
-					)...,
-				)
-				monitor.DisableChannel(params.ChannelId, params.ChannelName,
-					fmt.Sprintf("repeated upstream stream cuts (%d consecutive)", consecutiveFailures))
-			}
-		}
-
-		// Do not immediately auto-disable; transient
-		monitor.Emit(params.ChannelId, false)
-		return
-	}
-
-	// Auth/permission/quota errors (401/403 or vendor-indicated) -> suspend ability with
-	// exponential backoff (fatal errors jump to max); escalate to auto-disable only if fatal.
-	isAuthQuota := params.Err.StatusCode == http.StatusUnauthorized || params.Err.StatusCode == http.StatusForbidden || classifyAuthLike(&params.Err)
-	if isAuthQuota {
-		backoff := calculateBackoffDuration(params.ChannelId, true)
-		lg.Error("ability suspended due to auth/permission error",
+	// A black hole (no response before the deadline) is a hard failure: take the
+	// channel out immediately rather than counting toward the threshold.
+	if hardDown {
+		lg.Error("channel disabled: upstream did not answer before the deadline",
 			appendRelayFailureFields(params,
 				zap.Error(params.Err.RawError),
-				zap.String("suspension_rationale", "authentication or permission failure; suspending ability pending credential verification"),
+				zap.String("disable_rationale", "upstream timed out / went silent; no response before the relay deadline"),
+			)...,
+		)
+		monitor.DisableChannel(params.ChannelId, params.ChannelName,
+			"upstream timed out / no response before the relay deadline")
+		monitor.Emit(params.ChannelId, false)
+		return
+	}
+
+	// Every other upstream fault is treated identically: no status-code
+	// archaeology. The failure observation has already been recorded by the
+	// caller, so the consecutive-failure count reflects this attempt.
+	threshold := config.ChannelDisableAfterFailures
+	if threshold <= 0 {
+		threshold = 3
+	}
+	failures := dbmodel.GetConsecutiveChannelFailures(params.ChannelId)
+	if failures >= threshold {
+		lg.Error("channel disabled after repeated upstream failures",
+			appendRelayFailureFields(params,
+				zap.Int("consecutive_failures", failures),
+				zap.Int("disable_threshold", threshold),
+				zap.String("disable_rationale", "channel kept failing; removed from rotation until it answers a recovery test"),
+			)...,
+		)
+		monitor.DisableChannel(params.ChannelId, params.ChannelName,
+			fmt.Sprintf("failed %d times in a row", failures))
+		monitor.Emit(params.ChannelId, false)
+		return
+	}
+
+	// Park the ability briefly so the same broken channel is not hammered on
+	// the next request; it returns when the backoff expires (or is disabled if
+	// it keeps failing).
+	backoff := calculateBackoffDuration(params.ChannelId, false)
+	if suspendErr := dbmodel.SuspendAbility(ctx, params.Group, params.OriginalModel, params.ChannelId, backoff); suspendErr != nil {
+		lg.Error("failed to suspend ability for channel",
+			appendRelayFailureFields(params,
+				zap.Error(errors.Wrap(suspendErr, "suspend ability failed")),
 				zap.Duration("suspension_duration", backoff),
 			)...,
 		)
-		if suspendErr := dbmodel.SuspendAbility(ctx, params.Group, params.OriginalModel, params.ChannelId, backoff); suspendErr != nil {
-			lg.Error("failed to suspend ability for auth/permission",
-				appendRelayFailureFields(params,
-					zap.Error(errors.Wrap(suspendErr, "suspend ability failed")),
-				)...,
-			)
-		}
-
-		if monitor.ShouldDisableChannel(&params.Err.Error, params.Err.StatusCode) {
-			lg.Error("channel disabled due to fatal auth/permission error",
-				appendRelayFailureFields(params,
-					zap.Error(params.Err.RawError),
-					zap.String("disable_rationale", "fatal auth error detected; channel automatically disabled"),
-				)...,
-			)
-			monitor.DisableChannel(params.ChannelId, params.ChannelName, params.Err.Message)
-		} else {
-			monitor.Emit(params.ChannelId, false)
-		}
-		return
 	}
-
-	// Default: not fatal -> record failure only. If fatal per policy, auto-disable.
-	if monitor.ShouldDisableChannel(&params.Err.Error, params.Err.StatusCode) {
-		lg.Error("channel disabled due to fatal error",
-			appendRelayFailureFields(params,
-				zap.Error(params.Err.RawError),
-				zap.String("disable_rationale", "fatal error per auto-disable policy; channel automatically disabled"),
-			)...,
-		)
-		monitor.DisableChannel(params.ChannelId, params.ChannelName, params.Err.Message)
-	} else {
-		monitor.Emit(params.ChannelId, false)
-	}
+	monitor.Emit(params.ChannelId, false)
 }
 
 // isUserOriginatedRelayError reports whether a relay failure was caused by caller-side

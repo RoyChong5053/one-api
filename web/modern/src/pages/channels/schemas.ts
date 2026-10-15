@@ -28,8 +28,6 @@ export const createChannelSchema = (tr?: SchemaTranslationFn) => {
     priority: z.coerce.number().int().default(0),
     weight: z.coerce.number().int().default(0),
     ratelimit: z.coerce.number().int().min(0).default(0),
-    // Automation policy class: paid (default) / free (quota-limited) / local (self-hosted).
-    cost_class: z.enum(['paid', 'free', 'local']).default('paid'),
     // AWS and Vertex AI specific config
     config: z
       .object({
@@ -44,6 +42,10 @@ export const createChannelSchema = (tr?: SchemaTranslationFn) => {
         // Supported endpoints for this channel (empty means use defaults)
         supported_endpoints: z.array(z.string()).optional(),
         mcp_tool_blacklist: z.array(z.string()).optional(),
+        // Per-channel stream-cut detection. Debugging aid for upstreams that
+        // randomly truncate: buffers this channel's stream so a cut can be
+        // retried instead of leaking a truncated answer.
+        stream_cut_detection: z.boolean().default(false),
         // iFlytek Spark (type 18): APPID|APISecret|APIKey
         spark_app_id: z.string().optional(),
         spark_api_secret: z.string().optional(),

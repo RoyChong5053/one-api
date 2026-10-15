@@ -440,6 +440,23 @@ var (
 	// Unit: seconds
 	SyncFrequency = env.Int("SYNC_FREQUENCY", 2*60)
 
+	// ChannelFailurePoints is how much health a channel loses for every
+	// consecutive upstream failure. The channel starts at 100 and is
+	// auto-disabled once the remaining health reaches zero (or reaches the
+	// ChannelDisableAfterFailures count).
+	//
+	// Environment variable: CHANNEL_FAILURE_POINTS
+	// Default: 25
+	ChannelFailurePoints = env.Int("CHANNEL_FAILURE_POINTS", 25)
+
+	// ChannelDisableAfterFailures is the number of consecutive upstream
+	// failures after which a channel is auto-disabled. A success resets the
+	// counter, so only a genuinely unresponsive channel is taken out.
+	//
+	// Environment variable: CHANNEL_DISABLE_AFTER_FAILURES
+	// Default: 3
+	ChannelDisableAfterFailures = env.Int("CHANNEL_DISABLE_AFTER_FAILURES", 3)
+
 	// ChannelHealthWindowSize defines the sliding window size for tracking channel
 	// health. A larger window smooths out transient blips but reacts slower to
 	// sustained degradation.
@@ -894,23 +911,6 @@ var (
 	// Default: 5
 	// Unit: seconds
 	UpstreamDialTimeout = env.Int("UPSTREAM_DIAL_TIMEOUT", 5)
-
-	// BufferedStreamModels lists client-facing model names (comma-separated,
-	// case-insensitive) whose streaming responses are fully buffered before
-	// anything is written to the client. A provider that returns HTTP 200 but
-	// ends the stream without a terminal finish_reason ("stream cut", common on
-	// free/rate-limited tiers and in tool-calling/agent workloads) can then be
-	// treated as a retryable failure, so the relay falls back to another channel
-	// within the same request instead of surfacing a truncated reply.
-	// Trade-off: these models lose incremental streaming (time-to-first-token).
-	//
-	// Matched against both the requested (origin) model name and the mapped
-	// (actual) model name, so aliases like "auto-agent" work.
-	//
-	// Environment variable: BUFFERED_STREAM_MODELS
-	// Default: "" (disabled)
-	// Example: "auto-agent,auto-gemini"
-	BufferedStreamModels = splitCSVLower(strings.TrimSpace(env.String("BUFFERED_STREAM_MODELS", "")))
 
 	// BufferedStreamMaxBytes caps how much of a buffered streaming response is
 	// held in memory. Once exceeded, the relay flushes what it has and streams
@@ -1957,23 +1957,4 @@ func splitCSVLower(raw string) []string {
 		}
 	}
 	return out
-}
-
-// IsBufferedStreamModel reports whether streaming responses for the given model
-// name should be fully buffered before being sent to the client. Matching is
-// case-insensitive. It is backed by BUFFERED_STREAM_MODELS.
-func IsBufferedStreamModel(model string) bool {
-	if len(BufferedStreamModels) == 0 {
-		return false
-	}
-	name := strings.ToLower(strings.TrimSpace(model))
-	if name == "" {
-		return false
-	}
-	for _, candidate := range BufferedStreamModels {
-		if candidate == name {
-			return true
-		}
-	}
-	return false
 }

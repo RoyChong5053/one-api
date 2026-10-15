@@ -303,6 +303,23 @@ func CacheGetGroupModelsV2(ctx context.Context, group string) (models []dto.Enab
 var group2model2channels map[string]map[string][]*Channel
 var channelSyncLock sync.RWMutex
 
+// channelStreamCutDetection caches the per-channel stream-cut detection flag so
+// the relay can decide whether to buffer a response without hitting the DB on
+// the hot path. It is rebuilt by InitChannelCache.
+var (
+	channelStreamCutDetection   = make(map[int]bool)
+	channelStreamCutDetectionMu sync.RWMutex
+)
+
+// ChannelWantsStreamCutDetection reports whether the channel with the given id
+// opted into buffered stream-cut detection. Reads the in-memory cache built by
+// InitChannelCache, so it is safe to call on the relay hot path.
+func ChannelWantsStreamCutDetection(channelId int) bool {
+	channelStreamCutDetectionMu.RLock()
+	defer channelStreamCutDetectionMu.RUnlock()
+	return channelStreamCutDetection[channelId]
+}
+
 // ---------------------------------------------------------------------------
 // Channel health tracking and instant circuit-breaking
 //
@@ -409,15 +426,15 @@ func rebuildSuspendedChannelsFromDB() {
 }
 
 func InitChannelCache() {
-	// One-time migration: label pre-existing IP-literal channels as local so
-	// they keep liveness-only automation instead of paid performance rules.
-	BackfillLocalCostClass()
-
 	newChannelId2channel := make(map[int]*Channel)
+	newStreamCutDetection := make(map[int]bool)
 	var channels []*Channel
 	DB.Where("status = ?", ChannelStatusEnabled).Find(&channels)
 	for _, channel := range channels {
 		newChannelId2channel[channel.Id] = channel
+		if channel.StreamCutDetectionEnabled() {
+			newStreamCutDetection[channel.Id] = true
+		}
 	}
 
 	var allAbilities []*Ability
@@ -479,6 +496,10 @@ func InitChannelCache() {
 	channelSyncLock.Lock()
 	group2model2channels = newGroup2model2channels
 	channelSyncLock.Unlock()
+
+	channelStreamCutDetectionMu.Lock()
+	channelStreamCutDetection = newStreamCutDetection
+	channelStreamCutDetectionMu.Unlock()
 
 	// Rebuild the fast-path in-memory suspension map so that the circuit breaker
 	// does not need to wait for the next periodic sync.
@@ -643,12 +664,12 @@ func CacheGetSatisfiedChannel(group string, model string, preferLowestPriority b
 		// to be a uniform random pick, which meant a known-dead channel
 		// sitting at the back of the queue was as likely to be picked as a
 		// healthy one.
-		channel = selectByHealthBand(candidateChannels[endIdx:], model)
+		channel = selectByWeight(candidateChannels[endIdx:])
 		logger.Logger.Debug("select channel in cache (lowest priority, health-banded)",
 			zap.String("channel_name", channel.Name), zap.Int("channel_id", channel.Id))
 		return channel, nil
 	}
-	channel = selectByHealthBand(candidateChannels[:endIdx], model)
+	channel = selectByWeight(candidateChannels[:endIdx])
 	logger.Logger.Info("select channel in cache", zap.String("channel_name", channel.Name), zap.Int("channel_id", channel.Id))
 	return channel, nil
 }
@@ -763,7 +784,7 @@ func CacheGetSatisfiedChannelExcluding(group string, model string, preferLowestP
 
 		// If there are lower priority channels available, select from them
 		if endIdx < len(candidateChannels) {
-			channel := selectByHealthBand(candidateChannels[endIdx:], model)
+			channel := selectByWeight(candidateChannels[endIdx:])
 			logger.Logger.Debug("select channel in cache (lowest priority, health-banded)", zap.String("channel_name", channel.Name), zap.Int("channel_id", channel.Id))
 			return channel, nil
 		} else {
@@ -798,31 +819,19 @@ func CacheGetSatisfiedChannelExcluding(group string, model string, preferLowestP
 			return nil, errors.New("no channels with maximum priority available")
 		}
 
-		channel := selectByHealthBand(maxPriorityChannels, model)
+		channel := selectByWeight(maxPriorityChannels)
 		logger.Logger.Debug("select channel in cache (highest priority, health-banded)", zap.String("channel_name", channel.Name), zap.Int("channel_id", channel.Id))
 		return channel, nil
 	}
 }
 
-// selectByHealthBand picks a channel from a set that already shares one
-// priority, in two stages.
+// selectByWeight picks a channel from a set that already shares one priority.
 //
-// Stage one is a hard gate on health. Channels are bucketed into healthy,
-// degraded and unhealthy by their composite health score, and only the best
-// non-empty bucket is considered. This is why a channel with weight=100 but an
-// unhealthy band receives zero traffic: the configured weight is never allowed
-// to outvote the health verdict.
-//
-// Stage two applies the operator's configured Weight, but only as a tie-breaker
-// among channels that already landed in the same bucket. Weight=3 therefore
-// means "send about three times the traffic of its equally-healthy peers", not
-// "always prefer this one".
-//
-// The final fallback exists so a total outage in the health signal degrades into
-// "spread traffic anyway" rather than an error. When every candidate is
-// unhealthy there is no better option, and starving them all would turn a
-// degraded fleet into a hard outage.
-func selectByHealthBand(channels []*Channel, model string) *Channel {
+// Selection is a plain weighted random draw: the operator's configured Weight
+// is the only lever. Health no longer gates this pool — a channel that cannot
+// answer is auto-disabled by the relay after enough consecutive failures, and
+// its temporary suspension already removed it from the set before this point.
+func selectByWeight(channels []*Channel) *Channel {
 	if len(channels) == 0 {
 		return nil
 	}
@@ -830,47 +839,9 @@ func selectByHealthBand(channels []*Channel, model string) *Channel {
 		return channels[0]
 	}
 
-	var healthy, degraded, unhealthy []*Channel
-	for _, ch := range channels {
-		switch GetChannelHealthBand(ch.Id) {
-		case BandHealthy:
-			healthy = append(healthy, ch)
-		case BandDegraded, BandUnknown:
-			// Unknown is grouped with degraded rather than healthy:
-			// a channel with too little evidence to judge should not
-			// outrank one that has been demonstrably working.
-			degraded = append(degraded, ch)
-		default:
-			unhealthy = append(unhealthy, ch)
-		}
-	}
-
-	pool := healthy
-	switch {
-	case len(pool) > 0:
-	case len(degraded) > 0:
-		pool = degraded
-		logger.Logger.Debug("no healthy channel available, falling back to degraded",
-			zap.String("model", model),
-			zap.Int("degraded", len(degraded)),
-			zap.Int("unhealthy", len(unhealthy)),
-		)
-	case len(unhealthy) > 0:
-		pool = unhealthy
-		logger.Logger.Warn("all candidate channels are unhealthy, falling back to full set",
-			zap.String("model", model),
-			zap.Int("candidates", len(unhealthy)),
-		)
-	default:
-		return channels[0]
-	}
-
-	// Inside the chosen band, apply the configured weight. Any channel whose
-	// weight is unset reads as 1 via GetWeight, so this degrades gracefully to
-	// a uniform pick across an evenly configured tier.
 	totalWeight := 0.0
-	weights := make([]float64, len(pool))
-	for i, ch := range pool {
+	weights := make([]float64, len(channels))
+	for i, ch := range channels {
 		w := float64(ch.GetWeight())
 		if w <= 0 {
 			w = 1
@@ -879,7 +850,7 @@ func selectByHealthBand(channels []*Channel, model string) *Channel {
 		totalWeight += w
 	}
 	if totalWeight <= 0 {
-		return pool[0]
+		return channels[0]
 	}
 
 	r := rand.Float64() * totalWeight
@@ -887,15 +858,8 @@ func selectByHealthBand(channels []*Channel, model string) *Channel {
 	for i, w := range weights {
 		cumulative += w
 		if r < cumulative {
-			return pool[i]
+			return channels[i]
 		}
 	}
-	return pool[len(pool)-1]
-}
-
-// selectByHealthWeight is retained for callers and tests written against the old
-// name. It now applies band gating rather than multiplying weight by a floored
-// health score.
-func selectByHealthWeight(channels []*Channel, model string) *Channel {
-	return selectByHealthBand(channels, model)
+	return channels[len(channels)-1]
 }

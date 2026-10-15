@@ -12,7 +12,7 @@ import (
 	"github.com/Laisky/errors/v2"
 	"github.com/gin-gonic/gin"
 
-	"github.com/Laisky/one-api/common/config"
+	"github.com/Laisky/one-api/model"
 	metalib "github.com/Laisky/one-api/relay/meta"
 	relaymodel "github.com/Laisky/one-api/relay/model"
 )
@@ -310,24 +310,21 @@ func parseStreamOutcome(buf []byte) streamBufferOutcome {
 	return outcome
 }
 
-// shouldBufferStream reports whether the current streaming request targets a
-// configured buffered-stream model. It matches both the requested (origin) and
-// mapped (actual) model names so aliases such as "auto-agent" are covered.
+// shouldBufferStream reports whether the channel serving the current streaming
+// request opted into stream-cut detection. The flag is per-channel: buffering
+// costs incremental streaming, so it is only worth paying on the rare upstream
+// that randomly truncates a response mid-stream. The buffered response can then
+// be discarded and retried on another channel instead of leaking a truncated
+// answer to the client.
 func shouldBufferStream(c *gin.Context, meta *metalib.Meta) bool {
-	if meta == nil || !meta.IsStream {
-		return false
-	}
-	if len(config.BufferedStreamModels) == 0 {
+	if meta == nil || !meta.IsStream || meta.ChannelId == 0 {
 		return false
 	}
 	if c.Writer.Written() {
 		// Response already started; buffering cannot un-send it.
 		return false
 	}
-	if config.IsBufferedStreamModel(meta.OriginModelName) {
-		return true
-	}
-	return config.IsBufferedStreamModel(meta.ActualModelName)
+	return model.ChannelWantsStreamCutDetection(meta.ChannelId)
 }
 
 // newStreamCutError builds the retryable error returned when a buffered stream

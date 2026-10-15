@@ -2,7 +2,7 @@ import type { UseFormReturn } from 'react-hook-form';
 import { Button } from '@/components/ui/button';
 import { FormControl, FormField, FormItem, FormMessage } from '@/components/ui/form';
 import { Input } from '@/components/ui/input';
-import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
+import { Checkbox } from '@/components/ui/checkbox';
 import { Textarea } from '@/components/ui/textarea';
 import { INFERENCE_PROFILE_ARN_MAP_EXAMPLE } from '../constants';
 import { formatJSON } from '../helpers';
@@ -89,28 +89,19 @@ export const ChannelAdvancedSettings = ({ form, normalizedChannelType, tr }: Cha
 
       <FormField
         control={form.control}
-        name="cost_class"
+        name="config.stream_cut_detection"
         render={({ field }) => (
-          <FormItem>
+          <FormItem className="flex flex-row items-center gap-3 space-y-0 pt-6">
+            <FormControl>
+              <Checkbox checked={!!field.value} onCheckedChange={(checked) => field.onChange(checked === true)} />
+            </FormControl>
             <LabelWithHelp
-              label={tr('cost_class.label', 'Cost Class')}
+              label={tr('stream_cut_detection.label', 'Stream-cut detection')}
               help={tr(
-                'cost_class.help',
-                'Automation policy. paid: full health automation, slow channels may be disabled. free: quota-limited, never disabled for rate limits or slowness, and not probed proactively to protect quota. local: self-hosted, slow is expected, only liveness failure disables it.'
+                'stream_cut_detection.help',
+                'Debugging aid for an upstream that randomly truncates replies: buffer this channel\'s stream so a mid-stream cut is discarded and retried instead of leaking a partial answer. It costs incremental streaming, so leave it off unless this specific channel misbehaves.'
               )}
             />
-            <Select onValueChange={field.onChange} value={field.value || 'paid'}>
-              <FormControl>
-                <SelectTrigger className={errorClass('cost_class')}>
-                  <SelectValue placeholder={tr('cost_class.placeholder', 'paid')} />
-                </SelectTrigger>
-              </FormControl>
-              <SelectContent>
-                <SelectItem value="paid">{tr('cost_class.paid', 'Paid')}</SelectItem>
-                <SelectItem value="free">{tr('cost_class.free', 'Free (quota-limited)')}</SelectItem>
-                <SelectItem value="local">{tr('cost_class.local', 'Local (self-hosted)')}</SelectItem>
-              </SelectContent>
-            </Select>
             <FormMessage />
           </FormItem>
         )}

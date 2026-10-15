@@ -8,7 +8,6 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
 
-	"github.com/Laisky/one-api/common/config"
 	metalib "github.com/Laisky/one-api/relay/meta"
 )
 
@@ -165,9 +164,9 @@ func TestStreamBufferWriterSettle(t *testing.T) {
 }
 
 func TestShouldBufferStream(t *testing.T) {
-	orig := config.BufferedStreamModels
-	t.Cleanup(func() { config.BufferedStreamModels = orig })
-
+	// Buffering is now per-channel: it is off unless the serving channel opted
+	// into stream-cut detection (see model.ChannelWantsStreamCutDetection). The
+	// model package owns that lookup; here we pin the request-level guards.
 	gin.SetMode(gin.TestMode)
 	newCtx := func() *gin.Context {
 		rec := httptest.NewRecorder()
@@ -175,15 +174,11 @@ func TestShouldBufferStream(t *testing.T) {
 		return c
 	}
 
-	config.BufferedStreamModels = []string{"auto-agent"}
-
-	require.True(t, shouldBufferStream(newCtx(), &metalib.Meta{IsStream: true, OriginModelName: "auto-agent"}))
-	require.True(t, shouldBufferStream(newCtx(), &metalib.Meta{IsStream: true, ActualModelName: "AUTO-AGENT"}))
-	require.False(t, shouldBufferStream(newCtx(), &metalib.Meta{IsStream: false, OriginModelName: "auto-agent"}))
-	require.False(t, shouldBufferStream(newCtx(), &metalib.Meta{IsStream: true, OriginModelName: "auto-chat"}))
-
-	config.BufferedStreamModels = nil
-	require.False(t, shouldBufferStream(newCtx(), &metalib.Meta{IsStream: true, OriginModelName: "auto-agent"}))
+	require.False(t, shouldBufferStream(newCtx(), nil))
+	require.False(t, shouldBufferStream(newCtx(), &metalib.Meta{IsStream: false, ChannelId: 1}))
+	require.False(t, shouldBufferStream(newCtx(), &metalib.Meta{IsStream: true, ChannelId: 0}))
+	// A channel that never opted in is not in the cache and must not buffer.
+	require.False(t, shouldBufferStream(newCtx(), &metalib.Meta{IsStream: true, ChannelId: 987654}))
 }
 
 func TestNewStreamCutErrorIsRetryableUpstream(t *testing.T) {

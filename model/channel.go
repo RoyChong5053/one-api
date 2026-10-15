@@ -52,13 +52,10 @@ type Channel struct {
 	Priority           *int64  `json:"priority" gorm:"bigint;default:0"`
 	// Favorite pins a channel to the top of the admin list. It is a pure UI
 	// convenience and never influences routing.
-	Favorite           bool    `json:"favorite" gorm:"default:false;index"`
-	// CostClass selects the automation policy for this channel. See
-	// model/channel_policy.go. Empty is treated as "paid".
-	CostClass          string  `json:"cost_class" gorm:"type:varchar(16);index"`
-	Config             string  `json:"config"`
-	SystemPrompt       *string `json:"system_prompt" gorm:"type:text"`
-	RateLimit          *int    `json:"ratelimit" gorm:"column:ratelimit;default:0"`
+	Favorite     bool    `json:"favorite" gorm:"default:false;index"`
+	Config       string  `json:"config"`
+	SystemPrompt *string `json:"system_prompt" gorm:"type:text"`
+	RateLimit    *int    `json:"ratelimit" gorm:"column:ratelimit;default:0"`
 	// Preferred testing model for this channel (optional)
 	// If empty or nil, the system will auto-select the cheapest supported model at test time.
 	TestingModel *string `json:"testing_model" gorm:"column:testing_model;type:varchar(255)"`
@@ -122,6 +119,14 @@ type ChannelConfig struct {
 	APIFormat         string                `json:"api_format,omitempty"`
 	Tooling           *ChannelToolingConfig `json:"tooling,omitempty"`
 	MCPToolBlacklist  []string              `json:"mcp_tool_blacklist,omitempty"`
+	// StreamCutDetection enables per-channel stream-cut detection. When set,
+	// the relay buffers this channel's streaming response and, if the upstream
+	// ends the stream without a terminal finish_reason, discards the partial
+	// output and counts it as an upstream failure. This is a debugging tool for
+	// the handful of upstreams that randomly truncate; it costs incremental
+	// streaming, so it is off by default and should only be enabled on the
+	// misbehaving channel.
+	StreamCutDetection bool `json:"stream_cut_detection,omitempty"`
 	// SupportedEndpoints is a list of endpoint names that this channel supports.
 	// When nil or empty, the channel uses default endpoints for its type.
 	// Endpoint names: chat_completions, completions, embeddings, moderations,
@@ -1746,6 +1751,19 @@ func (channel *Channel) Delete() error {
 	}
 	InvalidateChannelModelCaches(oldGroups)
 	return nil
+}
+
+// StreamCutDetectionEnabled reports whether this channel opts into stream-cut
+// detection (buffered streaming). See ChannelConfig.StreamCutDetection.
+func (channel *Channel) StreamCutDetectionEnabled() bool {
+	if channel == nil {
+		return false
+	}
+	cfg, err := channel.LoadConfig()
+	if err != nil {
+		return false
+	}
+	return cfg.StreamCutDetection
 }
 
 func (channel *Channel) LoadConfig() (ChannelConfig, error) {
