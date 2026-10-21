@@ -117,6 +117,23 @@ func readinessURL(ch *model.Channel) string {
 	return base + "/v1/models"
 }
 
+// channelProbeKey returns the credential the relay would send to this
+// channel, or "" when the channel carries none. Only the first line is used,
+// so a key pasted with a trailing newline still authenticates.
+func channelProbeKey(ch *model.Channel) string {
+	if ch == nil {
+		return ""
+	}
+	key := strings.TrimSpace(ch.Key)
+	if key == "" {
+		return ""
+	}
+	if i := strings.IndexAny(key, "\r\n"); i >= 0 {
+		key = strings.TrimSpace(key[:i])
+	}
+	return key
+}
+
 // probeLocalChannel classifies an IP-literal channel. It returns a verdict
 // (localProbeOK when healthy), a human-readable detail, and the host RTT.
 func probeLocalChannel(ch *model.Channel, timeout time.Duration) (string, string, time.Duration) {
@@ -161,6 +178,13 @@ func probeLocalChannel(ch *model.Channel, timeout time.Duration) (string, string
 	req, err := http.NewRequest(http.MethodGet, u, nil)
 	if err != nil {
 		return localProbeServiceDown, "invalid readiness url", rtt
+	}
+	// Authenticate the probe with the channel's own key, exactly like the
+	// relay does. Upstreams behind a bearer token (modeldeck and friends)
+	// answer 401 without it, which used to look like a dead service and got
+	// the channel auto-disabled on every tick.
+	if key := channelProbeKey(ch); key != "" {
+		req.Header.Set("Authorization", "Bearer "+key)
 	}
 	client := &http.Client{
 		Timeout: timeout,
