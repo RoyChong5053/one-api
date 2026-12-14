@@ -21,6 +21,10 @@ const AWS_BEDROCK_CHANNEL_TYPE = 33;
 export const ChannelAdvancedSettings = ({ form, normalizedChannelType, tr }: ChannelAdvancedSettingsProps) => {
   const fieldHasError = (name: string) => !!(form.formState.errors as any)?.[name];
   const errorClass = (name: string) => (fieldHasError(name) ? 'border-destructive focus-visible:ring-destructive' : '');
+  // Stream-cut detection is meaningless for a local channel: it is forced off
+  // by the local relay profile, so grey out the control instead of silently
+  // ignoring it.
+  const localModel = form.watch('config.local_model');
 
   const _formatOtherConfig = () => {
     const current = form.getValues('other');
@@ -93,7 +97,11 @@ export const ChannelAdvancedSettings = ({ form, normalizedChannelType, tr }: Cha
         render={({ field }) => (
           <FormItem className="flex flex-row items-center gap-3 space-y-0 pt-6">
             <FormControl>
-              <Checkbox checked={!!field.value} onCheckedChange={(checked) => field.onChange(checked === true)} />
+              <Checkbox
+                checked={!!field.value}
+                disabled={!!localModel}
+                onCheckedChange={(checked) => field.onChange(checked === true)}
+              />
             </FormControl>
             <LabelWithHelp
               label={tr('stream_cut_detection.label', 'Stream-cut detection')}
@@ -102,6 +110,46 @@ export const ChannelAdvancedSettings = ({ form, normalizedChannelType, tr }: Cha
                 'Debugging aid for an upstream that randomly truncates replies: buffer this channel\'s stream so a mid-stream cut is discarded and retried instead of leaking a partial answer. It costs incremental streaming, so leave it off unless this specific channel misbehaves.'
               )}
             />
+            <FormMessage />
+          </FormItem>
+        )}
+      />
+
+      <FormField
+        control={form.control}
+        name="config.local_model"
+        render={({ field }) => (
+          <FormItem className="flex flex-row items-center gap-3 space-y-0 pt-6">
+            <FormControl>
+              <Checkbox checked={!!field.value} onCheckedChange={(checked) => field.onChange(checked === true)} />
+            </FormControl>
+            <LabelWithHelp
+              label={tr('local_model.label', 'Local model')}
+              help={tr(
+                'local_model.help',
+                'Self-hosted or LAN inference server (llama.cpp, modeldeck, Ollama...). It gets no total-duration deadline (LOCAL_RELAY_TIMEOUT), is never suspended or auto-disabled by relay faults, and ignores stream-cut detection. Liveness is owned by the LAN supervisor. Tick this for a model you run yourself; leave it off for cloud APIs.'
+              )}
+            />
+            <FormMessage />
+          </FormItem>
+        )}
+      />
+
+      <FormField
+        control={form.control}
+        name="config.relay_timeout_sec"
+        render={({ field }) => (
+          <FormItem>
+            <LabelWithHelp
+              label={tr('relay_timeout_sec.label', 'Relay timeout (s)')}
+              help={tr(
+                'relay_timeout_sec.help',
+                'Override the upstream deadline for this channel, in seconds. 0 follows the default: the cloud cap for ordinary channels, LOCAL_RELAY_TIMEOUT for local models.'
+              )}
+            />
+            <FormControl>
+              <Input type="number" min="0" className={errorClass('config.relay_timeout_sec')} {...field} />
+            </FormControl>
             <FormMessage />
           </FormItem>
         )}

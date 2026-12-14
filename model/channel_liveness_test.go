@@ -43,6 +43,32 @@ func TestIsLocalIPChannel(t *testing.T) {
 	}
 }
 
+func TestChannelProbeAddr(t *testing.T) {
+	cases := []struct {
+		name   string
+		base   *string
+		config string
+		want   string
+	}{
+		{"ip is always probed", strPtr("http://192.168.10.1:11436"), "", "192.168.10.1:11436"},
+		{"hostname skipped without local flag", strPtr("https://api.openai.com"), "", ""},
+		{"hostname probed when flagged local", strPtr("https://loq.lan:12688"), `{"local_model":true}`, "loq.lan:12688"},
+		{"tailscale ip is an ip literal", strPtr("http://100.116.75.51:12688"), "", "100.116.75.51:12688"},
+		{"local flag without base url", nil, `{"local_model":true}`, ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ch := &Channel{Id: 1, BaseURL: tc.base, Config: tc.config}
+			if got := ChannelProbeAddr(ch); got != tc.want {
+				t.Fatalf("ChannelProbeAddr=%q want %q", got, tc.want)
+			}
+		})
+	}
+	if ChannelProbeAddr(nil) != "" {
+		t.Fatal("nil channel must have no probe address")
+	}
+}
+
 func TestChannelLinkSnapshotRoundTrip(t *testing.T) {
 	channelLinkMu.Lock()
 	channelLinkStore = map[int]*channelLinkState{}

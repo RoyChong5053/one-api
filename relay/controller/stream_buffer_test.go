@@ -8,6 +8,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
 
+	"github.com/Laisky/one-api/model"
 	metalib "github.com/Laisky/one-api/relay/meta"
 )
 
@@ -179,6 +180,12 @@ func TestShouldBufferStream(t *testing.T) {
 	require.False(t, shouldBufferStream(newCtx(), &metalib.Meta{IsStream: true, ChannelId: 0}))
 	// A channel that never opted in is not in the cache and must not buffer.
 	require.False(t, shouldBufferStream(newCtx(), &metalib.Meta{IsStream: true, ChannelId: 987654}))
+	// The local profile forces buffering off even if the channel opted in.
+	require.False(t, shouldBufferStream(newCtx(), &metalib.Meta{
+		IsStream:  true,
+		ChannelId: 987654,
+		Config:    model.ChannelConfig{LocalModel: true},
+	}))
 }
 
 func TestNewStreamCutErrorIsRetryableUpstream(t *testing.T) {

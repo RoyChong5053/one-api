@@ -28,7 +28,8 @@ import (
 // that does accept a connection still does not prove the inference server is
 // running on it.
 //
-// This supervisor owns IP-literal (LAN) channels only. On an interval it:
+// This supervisor owns LAN channels: IP literals, plus any channel explicitly
+// flagged as a local model (see model.ChannelProbeAddr). On an interval it:
 //
 //  1. pings the host with a bounded ICMP echo, so a powered-off node is
 //     detected in milliseconds instead of black-holing requests;
@@ -134,10 +135,10 @@ func channelProbeKey(ch *model.Channel) string {
 	return key
 }
 
-// probeLocalChannel classifies an IP-literal channel. It returns a verdict
+// probeLocalChannel classifies a LAN channel. It returns a verdict
 // (localProbeOK when healthy), a human-readable detail, and the host RTT.
 func probeLocalChannel(ch *model.Channel, timeout time.Duration) (string, string, time.Duration) {
-	addr := model.LocalChannelAddr(ch)
+	addr := model.ChannelProbeAddr(ch)
 	if addr == "" {
 		return localProbeOK, "", 0
 	}
@@ -205,9 +206,9 @@ func probeLocalChannel(ch *model.Channel, timeout time.Duration) (string, string
 	return localProbeOK, "", rtt
 }
 
-// runLocalChannelProbeTick probes every IP-literal channel once and reconciles
-// its status. It returns how many channels were probed and how many status
-// changes were made.
+// runLocalChannelProbeTick probes every LAN/default-local channel once and
+// reconciles its status. It returns how many channels were probed and how many
+// status changes were made.
 func runLocalChannelProbeTick() (probed, changed int) {
 	timeout := time.Duration(config.LocalChannelProbeTimeoutMs) * time.Millisecond
 	if timeout <= 0 {
@@ -219,7 +220,12 @@ func runLocalChannelProbeTick() (probed, changed int) {
 	}
 	lg := logger.Logger.Named("local_channel_supervisor")
 	for _, ch := range channels {
-		if ch == nil || !model.IsLocalIPChannel(ch) {
+		// A channel flagged as a local model is supervised here too, even when
+		// it is addressed by hostname or over Tailscale (100.64/10, which
+		// net.IP.IsPrivate does not treat as private). Otherwise the local
+		// relay profile would exempt it from relay-failure auto-disable while
+		// nothing else judged its liveness.
+		if ch == nil || model.ChannelProbeAddr(ch) == "" {
 			continue
 		}
 		// Manual disable is a human decision: never probe, never recover.

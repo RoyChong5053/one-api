@@ -119,8 +119,14 @@ func Relay(c *gin.Context) {
 	requestURL := c.Request.URL.String()
 	// Record the failure for the initial attempt before calculating backoff,
 	// so that exponential backoff sees the incremented consecutive-failure
-	// counter and escalates the suspension duration correctly.
-	dbmodel.RecordChannelObservation(lastFailedChannelId, failureObservation(c, bizErr, startTime))
+	// counter and escalates the suspension duration correctly. A local model
+	// channel opts out: its liveness is owned by the LAN supervisor, and relay
+	// faults there (slow generation, a cut stream) are not evidence of a dead
+	// upstream.
+	initialProfile := dbmodel.RelayProfileForConfig(relayMeta.Config)
+	if initialProfile.CountFailures {
+		dbmodel.RecordChannelObservation(lastFailedChannelId, failureObservation(c, bizErr, startTime))
+	}
 	// Ensure channel error processing is completed during graceful drain
 	graceful.GoCritical(ctx, "processChannelRelayError", func(ctx context.Context) {
 		processChannelRelayError(ctx, processChannelRelayErrorParams{
@@ -134,6 +140,7 @@ func Relay(c *gin.Context) {
 			ActualModel:   actualModel,
 			RequestURL:    requestURL,
 			Err:           *bizErr,
+			LocalModel:    initialProfile.LocalModel,
 		})
 	})
 
@@ -403,7 +410,10 @@ func Relay(c *gin.Context) {
 		PrometheusMonitor.RecordRelayRequest(c, retryMeta, retryStartTime, false, 0, 0, 0)
 
 		channelId = c.GetInt(ctxkey.ChannelId)
-		dbmodel.RecordChannelObservation(channelId, failureObservation(c, bizErr, retryStartTime))
+		retryProfile := dbmodel.RelayProfileForConfig(retryMeta.Config)
+		if retryProfile.CountFailures {
+			dbmodel.RecordChannelObservation(channelId, failureObservation(c, bizErr, retryStartTime))
+		}
 		failedChannels[channelId] = true                     // Track this failed channel
 		failedProviderTypes[c.GetInt(ctxkey.Channel)] = true // Track this failed provider
 		lastFailedChannelId = channelId
@@ -434,6 +444,7 @@ func Relay(c *gin.Context) {
 				ActualModel:   retryActualModel,
 				RequestURL:    requestURL,
 				Err:           *bizErr,
+				LocalModel:    retryProfile.LocalModel,
 			})
 		})
 	}
@@ -819,6 +830,9 @@ type processChannelRelayErrorParams struct {
 	ActualModel   string
 	RequestURL    string
 	Err           model.ErrorWithStatusCode
+	// LocalModel marks a self-hosted channel, whose liveness is owned by the
+	// LAN supervisor: relay faults there must not suspend or disable it.
+	LocalModel bool
 }
 
 // appendRelayFailureFields builds consistent relay failure context fields from params and appends extra fields.
@@ -941,6 +955,18 @@ func processChannelRelayError(ctx context.Context, params processChannelRelayErr
 	}
 	if isAdaptorInternalError(&params.Err) {
 		lg.Info("internal adaptor error, skipping channel suspension",
+			appendRelayFailureFields(params, zap.Error(params.Err.RawError))...,
+		)
+		monitor.Emit(params.ChannelId, false)
+		return
+	}
+
+	// A local model channel is judged by the LAN supervisor, not by relay
+	// faults. Suspending or disabling here would take a reachable local
+	// upstream out of rotation for being slow, or for a stream the caller
+	// abandoned — the exact cases the local profile exists to allow.
+	if params.LocalModel {
+		lg.Info("local model channel: skipping suspension/disable, liveness is owned by the LAN supervisor",
 			appendRelayFailureFields(params, zap.Error(params.Err.RawError))...,
 		)
 		monitor.Emit(params.ChannelId, false)

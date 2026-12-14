@@ -43,6 +43,40 @@ func SetupCommonRequestHeader(c *gin.Context, req *http.Request, meta *meta.Meta
 	}
 }
 
+// relayTimeoutFor resolves the upstream deadline for one request. Order of
+// precedence:
+//
+//  1. the channel's explicit relay_timeout_sec (0 = unset);
+//  2. rerank / embedding have their own module budgets (a local channel that
+//     also serves embeddings keeps EmbeddingTimeout, which is already tuned for
+//     CPU-only nodes);
+//  3. a channel flagged as a local model uses LocalRelayTimeout, which defaults
+//     to 0 = no total-duration cap;
+//  4. everything else uses RelayTimeout (the cloud cap).
+func relayTimeoutFor(meta *meta.Meta) time.Duration {
+	var timeout time.Duration
+	switch {
+	case meta != nil && meta.Mode == relaymode.Rerank:
+		timeout = time.Duration(config.RerankTimeout) * time.Second
+	case meta != nil && meta.Mode == relaymode.Embeddings:
+		timeout = time.Duration(config.EmbeddingTimeout) * time.Second
+		if timeout <= 0 {
+			timeout = time.Duration(config.RelayTimeout) * time.Second
+		}
+	case meta != nil && meta.Config.LocalModel:
+		timeout = time.Duration(config.LocalRelayTimeout) * time.Second
+	default:
+		timeout = time.Duration(config.RelayTimeout) * time.Second
+	}
+	if meta != nil && meta.Config.RelayTimeoutSec > 0 {
+		// An explicit per-channel cap wins over the profile default, so a slow
+		// free tier can be given more room than the cloud cap without being
+		// declared local.
+		timeout = time.Duration(meta.Config.RelayTimeoutSec) * time.Second
+	}
+	return timeout
+}
+
 func DoRequestHelper(a Adaptor, c *gin.Context, meta *meta.Meta, requestBody io.Reader) (*http.Response, error) {
 	fullRequestURL, err := a.GetRequestURL(meta)
 	if err != nil {
@@ -91,19 +125,11 @@ func DoRequestHelper(a Adaptor, c *gin.Context, meta *meta.Meta, requestBody io.
 	// Apply a per-request context deadline so that different relay modes can use
 	// different upstream timeouts. Rerank and embedding (many docs on slow
 	// CPU-only llama.cpp nodes) use their own timeouts; everything else uses
-	// RelayTimeout. EmbeddingTimeout=0 falls back to RelayTimeout.
+	// RelayTimeout. EmbeddingTimeout=0 falls back to RelayTimeout. A per-channel
+	// relay_timeout_sec wins over every default, and a channel flagged as a
+	// local model is exempt from the cloud cap (see relayTimeoutFor).
 	reqCtx := gmw.Ctx(c)
-	var timeout time.Duration
-	if meta != nil && meta.Mode == relaymode.Rerank {
-		timeout = time.Duration(config.RerankTimeout) * time.Second
-	} else if meta != nil && meta.Mode == relaymode.Embeddings {
-		timeout = time.Duration(config.EmbeddingTimeout) * time.Second
-		if timeout <= 0 {
-			timeout = time.Duration(config.RelayTimeout) * time.Second
-		}
-	} else {
-		timeout = time.Duration(config.RelayTimeout) * time.Second
-	}
+	timeout := relayTimeoutFor(meta)
 	if timeout > 0 {
 		// Keep the deadline for the whole upstream exchange (including response
 		// body read), but do NOT call cancel() here: resp.Body is consumed by

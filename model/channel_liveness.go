@@ -39,18 +39,39 @@ var (
 // nodes, a local llama.cpp) are considered; public hostnames are left alone to
 // avoid paying DNS and to avoid misreading a resolver hiccup as a dead node.
 func channelLinkAddr(ch *Channel) string {
-	if ch == nil || ch.BaseURL == nil {
+	addr, ok := channelHostPort(ch)
+	if !ok {
 		return ""
+	}
+	if net.ParseIP(addr.host) == nil {
+		return ""
+	}
+	return net.JoinHostPort(addr.host, addr.port)
+}
+
+type hostPort struct {
+	host string
+	port string
+}
+
+// channelHostPort parses a channel base URL into host and port, defaulting the
+// port from the scheme. ok is false when there is no usable base URL.
+func channelHostPort(ch *Channel) (hostPort, bool) {
+	if ch == nil || ch.BaseURL == nil {
+		return hostPort{}, false
 	}
 	raw := strings.TrimSpace(*ch.BaseURL)
 	if raw == "" {
-		return ""
+		return hostPort{}, false
 	}
 	u, err := url.Parse(raw)
 	if err != nil || u.Host == "" {
-		return ""
+		return hostPort{}, false
 	}
 	host := u.Hostname()
+	if host == "" {
+		return hostPort{}, false
+	}
 	port := u.Port()
 	if port == "" {
 		if u.Scheme == "https" {
@@ -59,16 +80,35 @@ func channelLinkAddr(ch *Channel) string {
 			port = "80"
 		}
 	}
-	if net.ParseIP(host) == nil {
-		return ""
-	}
-	return net.JoinHostPort(host, port)
+	return hostPort{host: host, port: port}, true
 }
 
 // LocalChannelAddr returns the host:port of an IP-literal channel upstream, or
 // "" when the channel is not an IP-literal endpoint.
 func LocalChannelAddr(ch *Channel) string {
 	return channelLinkAddr(ch)
+}
+
+// ChannelProbeAddr returns the host:port the LAN supervisor should probe.
+//
+// IP-literal channels keep the historical behaviour (DNS is never paid, and a
+// resolver hiccup is not mistaken for a dead node). A channel explicitly
+// flagged as a local model is probed even when it is addressed by hostname or
+// a Tailscale name, because the local relay profile exempts it from
+// relay-failure auto-disable: the supervisor then has to own its liveness, or
+// nothing would.
+func ChannelProbeAddr(ch *Channel) string {
+	if addr := channelLinkAddr(ch); addr != "" {
+		return addr
+	}
+	if ch == nil || !ch.LocalModelEnabled() {
+		return ""
+	}
+	hp, ok := channelHostPort(ch)
+	if !ok {
+		return ""
+	}
+	return net.JoinHostPort(hp.host, hp.port)
 }
 
 // IsLocalIPChannel reports whether a channel targets an IP-literal upstream and

@@ -320,6 +320,13 @@ func shouldBufferStream(c *gin.Context, meta *metalib.Meta) bool {
 	if meta == nil || !meta.IsStream || meta.ChannelId == 0 {
 		return false
 	}
+	if meta.Config.LocalModel {
+		// A local stream that ends early was usually cut by the caller or by
+		// this relay, not by the provider. Buffering it would withhold the
+		// answer and then discard it, and there is no faster channel to fall
+		// back to within the same request.
+		return false
+	}
 	if c.Writer.Written() {
 		// Response already started; buffering cannot un-send it.
 		return false

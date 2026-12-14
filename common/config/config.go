@@ -762,6 +762,17 @@ var (
 	// Recommended: 300 for most use cases
 	RelayTimeout = env.Int("RELAY_TIMEOUT", 0)
 
+	// LocalRelayTimeout bounds upstream HTTP requests for channels flagged as
+	// local models. Self-hosted generation length is unbounded and there is no
+	// faster channel to fall back to, so a two-minute cap only truncates good
+	// answers. 0 disables the total-duration deadline entirely; the caller's own
+	// timeout and the LAN supervisor remain as the outer bounds.
+	//
+	// Environment variable: LOCAL_RELAY_TIMEOUT
+	// Default: 0 (no timeout)
+	// Unit: seconds
+	LocalRelayTimeout = env.Int("LOCAL_RELAY_TIMEOUT", 0)
+
 	// UpstreamDialTimeout bounds the TCP connect phase of outbound relay
 	// requests. Without it a blackholed upstream rides the OS SYN-retry budget
 	// (~127s on Linux with tcp_syn_retries=6), during which the caller usually

@@ -46,6 +46,13 @@ export const createChannelSchema = (tr?: SchemaTranslationFn) => {
         // randomly truncate: buffers this channel's stream so a cut can be
         // retried instead of leaking a truncated answer.
         stream_cut_detection: z.boolean().default(false),
+        // Per-channel relay deadline override, in seconds. 0 follows the
+        // profile/global default.
+        relay_timeout_sec: z.coerce.number().int().min(0).default(0),
+        // Declares a self-hosted / LAN model server and selects the local relay
+        // profile: no total-duration deadline, no auto-disable from relay
+        // faults, and no buffered stream detection.
+        local_model: z.boolean().default(false),
         // iFlytek Spark (type 18): APPID|APISecret|APIKey
         spark_app_id: z.string().optional(),
         spark_api_secret: z.string().optional(),

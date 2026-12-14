@@ -127,6 +127,21 @@ type ChannelConfig struct {
 	// streaming, so it is off by default and should only be enabled on the
 	// misbehaving channel.
 	StreamCutDetection bool `json:"stream_cut_detection,omitempty"`
+	// LocalModel marks a self-hosted / LAN inference server (llama.cpp,
+	// modeldeck, Ollama, ...). It selects an explicit relay profile: no
+	// total-duration deadline, no auto-disable from relay faults, and no
+	// buffered stream detection. Liveness is owned by the LAN supervisor.
+	//
+	// This is an operator declaration, not a heuristic: a LAN host reached over
+	// Tailscale (100.64/10, which net.IP.IsPrivate does not cover) or behind a
+	// reverse proxy does not look "local" to an address check. See
+	// RelayProfileFor.
+	LocalModel bool `json:"local_model,omitempty"`
+	// RelayTimeoutSec overrides the upstream deadline for this channel, in
+	// seconds. 0 follows the profile/global default. It lets an operator keep
+	// the two-minute cloud cap while granting a specific slow free tier more
+	// room (or less).
+	RelayTimeoutSec int `json:"relay_timeout_sec,omitempty"`
 	// SupportedEndpoints is a list of endpoint names that this channel supports.
 	// When nil or empty, the channel uses default endpoints for its type.
 	// Endpoint names: chat_completions, completions, embeddings, moderations,
@@ -1764,6 +1779,19 @@ func (channel *Channel) StreamCutDetectionEnabled() bool {
 		return false
 	}
 	return cfg.StreamCutDetection
+}
+
+// LocalModelEnabled reports whether this channel is a self-hosted / LAN model
+// server and should use the local relay profile. See ChannelConfig.LocalModel.
+func (channel *Channel) LocalModelEnabled() bool {
+	if channel == nil {
+		return false
+	}
+	cfg, err := channel.LoadConfig()
+	if err != nil {
+		return false
+	}
+	return cfg.LocalModel
 }
 
 func (channel *Channel) LoadConfig() (ChannelConfig, error) {
