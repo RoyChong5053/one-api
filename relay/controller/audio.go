@@ -396,6 +396,10 @@ func RelayAudioHelper(c *gin.Context, relayMode int) *relaymodel.ErrorWithStatus
 	}()
 
 	for k, v := range resp.Header {
+		// Never forward upstream cookies (e.g. modeldeck deck_session) to API clients.
+		if strings.EqualFold(k, "Set-Cookie") {
+			continue
+		}
 		c.Writer.Header().Set(k, v[0])
 	}
 	c.Writer.WriteHeader(resp.StatusCode)
