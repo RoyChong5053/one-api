@@ -92,6 +92,7 @@
     "filters": {
       "apply": "Appliquer les filtres",
       "channel": "Canal",
+      "channel_all": "Tous les canaux",
       "channel_placeholder": "Entrer l'ID du canal",
       "end": "Heure de fin",
       "model": "Modèle",

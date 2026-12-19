@@ -92,6 +92,7 @@
     "filters": {
       "apply": "应用筛选",
       "channel": "渠道",
+      "channel_all": "全部渠道",
       "channel_placeholder": "输入渠道 ID",
       "end": "结束时间",
       "model": "模型",

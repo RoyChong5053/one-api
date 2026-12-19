@@ -34,11 +34,14 @@ type Log struct {
 	// When a channel has model mapping configured (e.g., "my-model" -> "gpt-4"),
 	// this field preserves the original model name requested ("my-model") while ModelName
 	// holds the mapped model used for billing ("gpt-4").
-	OriginModelName   string `json:"origin_model_name" gorm:"index;default:''"`
-	Quota             int    `json:"quota" gorm:"default:0;index"`             // Added index for sorting
-	PromptTokens      int    `json:"prompt_tokens" gorm:"default:0;index"`     // Added index for sorting
-	CompletionTokens  int    `json:"completion_tokens" gorm:"default:0;index"` // Added index for sorting
-	ChannelId         int    `json:"channel" gorm:"index"`
+	OriginModelName  string `json:"origin_model_name" gorm:"index;default:''"`
+	Quota            int    `json:"quota" gorm:"default:0;index"`             // Added index for sorting
+	PromptTokens     int    `json:"prompt_tokens" gorm:"default:0;index"`     // Added index for sorting
+	CompletionTokens int    `json:"completion_tokens" gorm:"default:0;index"` // Added index for sorting
+	ChannelId        int    `json:"channel" gorm:"index"`
+	// ChannelName is a display-only enrichment resolved by the log listing
+	// endpoints (see AttachChannelNames). It is never persisted.
+	ChannelName       string `json:"channel_name" gorm:"-"`
 	RequestId         string `json:"request_id" gorm:"default:''"`
 	TraceId           string `json:"trace_id" gorm:"type:varchar(64);index;default:''"` // TraceID from gin-middlewares
 	UpdatedAt         int64  `json:"updated_at" gorm:"bigint;autoUpdateTime:milli"`
@@ -499,6 +502,63 @@ func RecordManageLog(ctx context.Context, userId int, field string, previous any
 		Content:   buildManageLogContent(field, previous, next, note),
 	}
 	recordLogHelper(ctx, log)
+}
+
+// RecordManageLogWithChannel captures an administrative modification tied to a
+// specific channel. The channel id is stored on the log row so scheduling-relevant
+// changes (status, weight, priority) are attributable and filterable from the log UI.
+func RecordManageLogWithChannel(ctx context.Context, userId int, channelId int, field string, previous any, next any, note string) {
+	log := &Log{
+		UserId:    userId,
+		Username:  GetUsernameById(userId),
+		CreatedAt: helper.GetTimestamp(),
+		Type:      LogTypeManage,
+		Content:   buildManageLogContent(field, previous, next, note),
+		ChannelId: channelId,
+	}
+	recordLogHelper(ctx, log)
+}
+
+// AttachChannelNames resolves channel names for log entries with a single
+// batched query so the UI can render "name (id)" without per-row lookups.
+// Entries whose channel no longer exists keep an empty ChannelName.
+func AttachChannelNames(logs []*Log) {
+	if len(logs) == 0 {
+		return
+	}
+	ids := make([]int, 0, len(logs))
+	seen := make(map[int]struct{}, len(logs))
+	for _, entry := range logs {
+		if entry == nil || entry.ChannelId <= 0 {
+			continue
+		}
+		if _, ok := seen[entry.ChannelId]; ok {
+			continue
+		}
+		seen[entry.ChannelId] = struct{}{}
+		ids = append(ids, entry.ChannelId)
+	}
+	if len(ids) == 0 {
+		return
+	}
+	var rows []struct {
+		Id   int
+		Name string
+	}
+	if err := DB.Model(&Channel{}).Select("id", "name").Where("id IN ?", ids).Find(&rows).Error; err != nil {
+		logger.Logger.Error("failed to resolve channel names for logs", zap.Error(err))
+		return
+	}
+	names := make(map[int]string, len(rows))
+	for _, row := range rows {
+		names[row.Id] = row.Name
+	}
+	for _, entry := range logs {
+		if entry == nil {
+			continue
+		}
+		entry.ChannelName = names[entry.ChannelId]
+	}
 }
 
 // RecordTopupLog writes a quota recharge entry with the provided description and amount.

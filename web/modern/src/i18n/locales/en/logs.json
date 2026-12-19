@@ -92,6 +92,7 @@
     "filters": {
       "apply": "Apply Filters",
       "channel": "Channel",
+      "channel_all": "All channels",
       "channel_placeholder": "Enter channel ID",
       "end": "End Time",
       "model": "Model",

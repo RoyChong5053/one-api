@@ -29,6 +29,17 @@ import { LogModelCell } from './components/LogModelCell';
 
 type LogRow = LogEntry;
 
+// Sentinel for the "all channels" option of the channel filter dropdown;
+// radix Select does not accept an empty string value.
+const ALL_CHANNELS_VALUE = '__all__';
+
+// formatChannelLabel renders "Name (ID)" when the backend resolved the channel
+// name, falling back to the bare ID (e.g. for deleted channels).
+const formatChannelLabel = (entry: { channel?: number; channel_name?: string }): string => {
+  if (!entry.channel) return '';
+  return entry.channel_name ? `${entry.channel_name} (${entry.channel})` : String(entry.channel);
+};
+
 interface LogStatistics {
   quota: number;
   token_count?: number;
@@ -119,6 +130,39 @@ export function LogsPage() {
     start_timestamp: toDateTimeLocal(Math.floor((Date.now() - 7 * 24 * 3600 * 1000) / 1000)),
     end_timestamp: toDateTimeLocal(Math.floor((Date.now() + 3600 * 1000) / 1000)),
   }));
+
+  // Channel options for the channel filter dropdown (admin/root only; the
+  // list endpoint omits channel keys server-side).
+  const [channelOptions, setChannelOptions] = useState<Array<{ id: number; name: string }>>([]);
+  useEffect(() => {
+    if (!isAdminOrRoot) return;
+    let cancelled = false;
+    const loadChannelOptions = async () => {
+      const options: Array<{ id: number; name: string }> = [];
+      try {
+        // Page through the admin channel list until everything is collected.
+        for (let p = 0; p < 20; p++) {
+          const res = await api.get(`/api/channel/?p=${p}&size=100`);
+          const { success, data: channels, total } = res.data ?? {};
+          if (!success || !Array.isArray(channels)) break;
+          channels.forEach((ch: any) => {
+            if (typeof ch?.id === 'number') {
+              options.push({ id: ch.id, name: typeof ch.name === 'string' ? ch.name : '' });
+            }
+          });
+          if (channels.length === 0) break;
+          if (typeof total === 'number' && (p + 1) * 100 >= total) break;
+        }
+      } catch (error) {
+        console.error('Failed to load channel options:', error);
+      }
+      if (!cancelled) setChannelOptions(options);
+    };
+    loadChannelOptions();
+    return () => {
+      cancelled = true;
+    };
+  }, [isAdminOrRoot]);
 
   // Statistics
   const [stat, setStat] = useState<LogStatistics>({ quota: 0 });
@@ -448,7 +492,7 @@ export function LogsPage() {
           log.origin_model_name || '',
           log.token_name || '',
           log.username || '',
-          log.channel ?? '',
+          formatChannelLabel(log),
           renderQuota(log.quota),
           log.quota,
           log.prompt_tokens || 0,
@@ -509,7 +553,10 @@ export function LogsPage() {
           {
             accessorKey: 'channel',
             header: t('logs.table.channel'),
-            cell: ({ row }: { row: any }) => <span className="font-mono text-sm">{row.original.channel || t('logs.labels.missing')}</span>,
+            cell: ({ row }: { row: any }) => {
+              const label = formatChannelLabel(row.original);
+              return <span className="font-mono text-sm">{label || t('logs.labels.missing')}</span>;
+            },
           } as ColumnDef<LogRow>,
         ]
       : []),
@@ -817,12 +864,22 @@ export function LogsPage() {
               <>
                 <div>
                   <Label className="text-xs">{t('logs.filters.channel')}</Label>
-                  <Input
-                    value={filters.channel}
-                    onChange={(e) => setFilters({ ...filters, channel: e.target.value })}
-                    placeholder={t('logs.filters.channel_placeholder')}
-                    className="h-9"
-                  />
+                  <Select
+                    value={filters.channel || ALL_CHANNELS_VALUE}
+                    onValueChange={(value) => setFilters({ ...filters, channel: value === ALL_CHANNELS_VALUE ? '' : value })}
+                  >
+                    <SelectTrigger className="h-9">
+                      <SelectValue placeholder={t('logs.filters.channel_placeholder')} />
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value={ALL_CHANNELS_VALUE}>{t('logs.filters.channel_all')}</SelectItem>
+                      {channelOptions.map((ch) => (
+                        <SelectItem key={ch.id} value={String(ch.id)}>
+                          {ch.name ? `${ch.name} (${ch.id})` : `#${ch.id}`}
+                        </SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
                 </div>
               </>
             )}

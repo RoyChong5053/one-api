@@ -21,6 +21,7 @@ export interface LogEntry {
   username?: string;
   user_id?: number;
   channel?: number;
+  channel_name?: string;
   quota: number;
   prompt_tokens?: number;
   completion_tokens?: number;

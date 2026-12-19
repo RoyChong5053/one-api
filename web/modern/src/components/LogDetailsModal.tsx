@@ -510,7 +510,7 @@ export function LogDetailsModal({ open, onOpenChange, log }: LogDetailsModalProp
     if (!log) return null;
 
     const username = log.username || user?.username || '—';
-    const channelDisplay = log.channel ?? '—';
+    const channelDisplay = log.channel_name ? `${log.channel_name} (${log.channel})` : log.channel ?? '—';
     const promptTokens = log.prompt_tokens ?? 0;
     const cachedPromptTokens = log.cached_prompt_tokens ?? 0;
     const completionTokens = log.completion_tokens ?? 0;

@@ -1931,6 +1931,21 @@ func UpdateChannelStatusById(id int, status int) {
 	}
 }
 
+// ChannelStatusName returns a stable human-readable label for a channel status
+// code, used in audit log entries.
+func ChannelStatusName(status int) string {
+	switch status {
+	case ChannelStatusEnabled:
+		return "enabled"
+	case ChannelStatusManuallyDisabled:
+		return "manually_disabled"
+	case ChannelStatusAutoDisabled:
+		return "auto_disabled"
+	default:
+		return fmt.Sprintf("unknown(%d)", status)
+	}
+}
+
 func UpdateChannelUsedQuota(id int, quota int64) {
 	if config.BatchUpdateEnabled {
 		addNewRecord(BatchUpdateTypeChannelUsedQuota, id, quota)

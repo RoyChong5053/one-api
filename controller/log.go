@@ -62,6 +62,7 @@ func GetAllLogs(c *gin.Context) {
 		helper.RespondError(c, err)
 		return
 	}
+	model.AttachChannelNames(logs)
 
 	// Get total count for pagination
 	totalCount, err := model.GetAllLogsCount(logType, startTimestamp, endTimestamp, modelName, username, tokenName, channel)
@@ -122,6 +123,7 @@ func GetUserLogs(c *gin.Context) {
 		helper.RespondError(c, err)
 		return
 	}
+	model.AttachChannelNames(logs)
 
 	// Get total count for pagination
 	totalCount, err := model.GetUserLogsCount(userId, logType, startTimestamp, endTimestamp, modelName, tokenName)
@@ -166,6 +168,7 @@ func GetTokenLogs(c *gin.Context) {
 		helper.RespondError(c, err)
 		return
 	}
+	model.AttachChannelNames(logs)
 
 	totalCount, err := model.GetUserLogsCount(userId, logType, startTimestamp, endTimestamp, modelName, tokenName)
 	if err != nil {
@@ -205,6 +208,7 @@ func SearchAllLogs(c *gin.Context) {
 		helper.RespondError(c, err)
 		return
 	}
+	model.AttachChannelNames(logs)
 
 	c.JSON(http.StatusOK, gin.H{
 		"success": true,
@@ -239,6 +243,7 @@ func SearchUserLogs(c *gin.Context) {
 		helper.RespondError(c, err)
 		return
 	}
+	model.AttachChannelNames(logs)
 
 	c.JSON(http.StatusOK, gin.H{
 		"success": true,

@@ -16,6 +16,7 @@ import (
 
 	"github.com/Laisky/one-api/common"
 	"github.com/Laisky/one-api/common/config"
+	"github.com/Laisky/one-api/common/ctxkey"
 	"github.com/Laisky/one-api/common/helper"
 	"github.com/Laisky/one-api/model"
 	"github.com/Laisky/one-api/relay"
@@ -451,7 +452,15 @@ func UpdateChannel(c *gin.Context) {
 			helper.RespondError(c, errors.New("Channel id is required"))
 			return
 		}
+		// Audit the manual status toggle: without this, a channel silently
+		// disabled for hours leaves no trace in the log UI.
+		previousStatus := model.ChannelStatusUnknown
+		if old, oldErr := model.GetChannelById(channel.Id, false); oldErr == nil && old != nil {
+			previousStatus = old.Status
+		}
 		model.UpdateChannelStatusById(channel.Id, channel.Status)
+		model.RecordManageLogWithChannel(c.Request.Context(), c.GetInt(ctxkey.Id), channel.Id, "status",
+			model.ChannelStatusName(previousStatus), model.ChannelStatusName(channel.Status), "")
 		c.JSON(http.StatusOK, gin.H{"success": true, "message": ""})
 		return
 	}
@@ -487,16 +496,70 @@ func UpdateChannel(c *gin.Context) {
 		}
 	}
 
+	// Snapshot scheduling-relevant fields before the update so the audit log
+	// can report exactly what changed in the database. The payload may omit
+	// fields (GORM zero-value skip), so comparing the persisted state before
+	// and after is the only truthful diff.
+	var preUpdate model.Channel
+	hasPreUpdate := false
+	if snap, snapErr := model.GetChannelById(channel.Id, false); snapErr == nil && snap != nil {
+		preUpdate = *snap
+		hasPreUpdate = true
+	}
+
 	err = channel.Update()
 	if err != nil {
 		helper.RespondError(c, err)
 		return
 	}
+	auditChannelSchedulingDiff(c, hasPreUpdate, preUpdate)
 	c.JSON(http.StatusOK, gin.H{
 		"success": true,
 		"message": "",
 		"data":    buildChannelResponsePayload(lg, channel),
 	})
+}
+
+// auditChannelSchedulingDiff compares the pre-update snapshot with the persisted
+// channel state and records manage-log entries for scheduling-relevant changes
+// (status, weight, priority). Best effort: audit failures never block the update.
+func auditChannelSchedulingDiff(c *gin.Context, hasPreUpdate bool, preUpdate model.Channel) {
+	if !hasPreUpdate || preUpdate.Id == 0 {
+		return
+	}
+	after, err := model.GetChannelById(preUpdate.Id, false)
+	if err != nil || after == nil {
+		return
+	}
+	operatorId := c.GetInt(ctxkey.Id)
+	auditCtx := c.Request.Context()
+	const source = "channel updated"
+	if preUpdate.Status != after.Status {
+		model.RecordManageLogWithChannel(auditCtx, operatorId, after.Id, "status",
+			model.ChannelStatusName(preUpdate.Status), model.ChannelStatusName(after.Status), source)
+	}
+	if channelWeightValue(preUpdate.Weight) != channelWeightValue(after.Weight) {
+		model.RecordManageLogWithChannel(auditCtx, operatorId, after.Id, "weight",
+			channelWeightValue(preUpdate.Weight), channelWeightValue(after.Weight), source)
+	}
+	if channelPriorityValue(preUpdate.Priority) != channelPriorityValue(after.Priority) {
+		model.RecordManageLogWithChannel(auditCtx, operatorId, after.Id, "priority",
+			channelPriorityValue(preUpdate.Priority), channelPriorityValue(after.Priority), source)
+	}
+}
+
+func channelWeightValue(weight *uint) int {
+	if weight == nil {
+		return 0
+	}
+	return int(*weight)
+}
+
+func channelPriorityValue(priority *int64) int64 {
+	if priority == nil {
+		return 0
+	}
+	return *priority
 }
 
 // GetChannelPricing returns the pricing configuration associated with the specified channel.

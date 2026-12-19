@@ -1,6 +1,7 @@
 package monitor
 
 import (
+	"context"
 	"fmt"
 
 	"github.com/Laisky/zap"
@@ -29,8 +30,21 @@ func notifyRootUser(subject string, content string) {
 	}
 }
 
+// auditChannelStatusChange records a system-initiated channel status change as a
+// manage-log entry (user 0 = system) before the status is applied, so automatic
+// disable/recover events are traceable from the log UI.
+func auditChannelStatusChange(channelId int, nextStatus int, note string) {
+	previous := model.ChannelStatusUnknown
+	if ch, err := model.GetChannelById(channelId, false); err == nil && ch != nil {
+		previous = ch.Status
+	}
+	model.RecordManageLogWithChannel(context.Background(), 0, channelId, "status",
+		model.ChannelStatusName(previous), model.ChannelStatusName(nextStatus), note)
+}
+
 // DisableChannel disable & notify
 func DisableChannel(channelId int, channelName string, reason string) {
+	auditChannelStatusChange(channelId, model.ChannelStatusAutoDisabled, reason)
 	model.UpdateChannelStatusById(channelId, model.ChannelStatusAutoDisabled)
 	logger.Logger.Info("channel has been disabled", zap.Int("id", channelId), zap.String("reason", reason))
 	subject := fmt.Sprintf("Channel Status Change Reminder")
@@ -69,6 +83,7 @@ func MetricDisableChannel(channelId int, successRate float64) {
 
 // EnableChannel enable & notify
 func EnableChannel(channelId int, channelName string) {
+	auditChannelStatusChange(channelId, model.ChannelStatusEnabled, "system auto-recovery")
 	model.UpdateChannelStatusById(channelId, model.ChannelStatusEnabled)
 	logger.Logger.Info("channel has been enabled", zap.Int("id", channelId))
 	subject := fmt.Sprintf("Channel Status Change Reminder")

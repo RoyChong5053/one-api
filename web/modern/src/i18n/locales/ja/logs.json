@@ -92,6 +92,7 @@
     "filters": {
       "apply": "フィルターを適用",
       "channel": "チャンネル",
+      "channel_all": "すべてのチャンネル",
       "channel_placeholder": "チャンネルIDを入力",
       "end": "終了時間",
       "model": "モデル",
