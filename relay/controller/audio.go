@@ -235,7 +235,14 @@ func RelayAudioHelper(c *gin.Context, relayMode int) *relaymodel.ErrorWithStatus
 	if err != nil {
 		return openai.ErrorWrapper(err, "get_request_body_failed", http.StatusInternalServerError)
 	}
-	requestBody := bytes.NewBuffer(rawBody)
+	upstreamBody := rawBody
+	if relayMode == relaymode.AudioSpeech && ttsRequest.Model != audioModel {
+		upstreamBody, err = rewriteAudioSpeechModel(rawBody, audioModel)
+		if err != nil {
+			return openai.ErrorWrapper(errors.Wrap(err, "rewrite audio model in request body"), "rewrite_model_failed", http.StatusInternalServerError)
+		}
+	}
+	requestBody := bytes.NewBuffer(upstreamBody)
 	// Reset gin Request.Body for any subsequent operations that may need it
 	c.Request.Body = io.NopCloser(bytes.NewReader(rawBody))
 	// responseFormat := c.DefaultPostForm("response_format", "json")
@@ -413,6 +420,28 @@ func RelayAudioHelper(c *gin.Context, relayMode int) *relaymodel.ErrorWithStatus
 		return openai.ErrorWrapper(err, "close_response_body_failed", http.StatusInternalServerError)
 	}
 	return nil
+}
+
+// rewriteAudioSpeechModel replaces the model field in an audio speech JSON body
+// while preserving every other field byte-for-byte as raw JSON.
+func rewriteAudioSpeechModel(body []byte, model string) ([]byte, error) {
+	var payload map[string]json.RawMessage
+	if err := json.Unmarshal(body, &payload); err != nil {
+		return nil, errors.Wrap(err, "unmarshal audio speech body")
+	}
+	if payload == nil {
+		return nil, errors.New("audio speech body is not a JSON object")
+	}
+	encodedModel, err := json.Marshal(model)
+	if err != nil {
+		return nil, errors.Wrap(err, "marshal audio model")
+	}
+	payload["model"] = encodedModel
+	rewritten, err := json.Marshal(payload)
+	if err != nil {
+		return nil, errors.Wrap(err, "marshal audio speech body")
+	}
+	return rewritten, nil
 }
 
 func getTextFromVTT(body []byte) (string, error) {
