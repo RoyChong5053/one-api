@@ -83,8 +83,16 @@ func RelayRerankHelper(c *gin.Context) *relaymodel.ErrorWithStatusCode {
 	provisionalLogId := recordProvisionalLog(c, meta, rerankRequest.Model, preConsumedQuota)
 	c.Set(ctxkey.ProvisionalLogId, provisionalLogId)
 
-	// Try rerank fan-out: split large document batches across multiple channels
-	if fanOutResult := TryFanOutRerank(c, meta, rerankRequest); fanOutResult != nil {
+	// Try rerank fan-out: split large document batches across multiple channels.
+	// A fan-out that could not score every document is an explicit error: no
+	// partial results and no re-sending the whole batch to one channel.
+	fanOutResult, fanOutErr := TryFanOutRerank(c, meta, rerankRequest)
+	if fanOutErr != nil {
+		lg.Error("rerank fan-out failed", zap.Error(fanOutErr))
+		_ = returnPreConsumedQuotaConservative(ctx, c, preConsumedQuota, meta.TokenId, "fanout_rerank_failed")
+		return openai.ErrorWrapper(fanOutErr, "rerank_fanout_failed", http.StatusBadGateway)
+	}
+	if fanOutResult != nil {
 		respBytes, marshalErr := json.Marshal(fanOutResult.Response)
 		if marshalErr != nil {
 			lg.Error("failed to marshal fan-out rerank response", zap.Error(marshalErr))

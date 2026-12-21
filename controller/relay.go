@@ -1002,17 +1002,17 @@ func processChannelRelayError(ctx context.Context, params processChannelRelayErr
 		return
 	}
 
-	// A black hole (no response before the deadline) is a hard failure: take the
-	// channel out immediately rather than counting toward the threshold.
+	// A deadline is a capacity signal, not a dead channel: on a local compute
+	// cluster a slow node is usually busy computing (or the batch was larger
+	// than one node could chew through within the timeout). Disabling it here
+	// let one oversized request take the whole channel pool out of rotation.
+	// Record the timeout for diagnostics, emit the failure, and return without
+	// disabling or suspending — one-api already tries the next channel.
 	if hardDown {
-		lg.Error("channel disabled: upstream did not answer before the deadline",
-			appendRelayFailureFields(params,
-				zap.Error(params.Err.RawError),
-				zap.String("disable_rationale", "upstream timed out / went silent; no response before the relay deadline"),
-			)...,
+		lg.Warn("upstream did not answer before the deadline (capacity/timeout, channel stays in rotation)",
+			appendRelayFailureFields(params, zap.Error(params.Err.RawError))...,
 		)
-		monitor.DisableChannel(params.ChannelId, params.ChannelName,
-			"upstream timed out / no response before the relay deadline")
+		dbmodel.RecordChannelObservation(params.ChannelId, dbmodel.ChannelObservation{Kind: dbmodel.OutcomeTimeout})
 		monitor.Emit(params.ChannelId, false)
 		return
 	}

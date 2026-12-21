@@ -86,13 +86,14 @@ func TestClientErrorsDoNotCount(t *testing.T) {
 	}
 }
 
-// TestEveryErrorKindCountsTheSame asserts the unified rule: 429, 5xx, timeout,
-// auth and stream-cut failures are all just "the channel did not answer".
+// TestEveryErrorKindCountsTheSame asserts the unified rule: 429, 5xx, auth and
+// stream-cut failures are all just "the channel did not answer". A TIMEOUT is
+// deliberately excluded: it is a capacity signal (busy/slow node), not a dead
+// channel, and must never cascade-disable the channel pool.
 func TestEveryErrorKindCountsTheSame(t *testing.T) {
 	kinds := []OutcomeKind{
 		OutcomeRateLimit,
 		OutcomeServerError,
-		OutcomeTimeout,
 		OutcomeAuthError,
 		OutcomeStreamCut,
 	}
@@ -139,5 +140,25 @@ func TestResetToFull(t *testing.T) {
 	}
 	if got := GetChannelHealthScore(1); got != 1.0 {
 		t.Fatalf("reset should restore full health, got %v", got)
+	}
+}
+
+// TestTimeoutsDoNotCount asserts that capacity timeouts are recorded but never
+// move the consecutive-failure counter, so a slow node cannot be disabled.
+func TestTimeoutsDoNotCount(t *testing.T) {
+	resetChannelHealthForTest(t)
+	for i := 0; i < disableAfter()+5; i++ {
+		RecordChannelObservation(7, ChannelObservation{Kind: OutcomeTimeout})
+	}
+	if got := GetConsecutiveChannelFailures(7); got != 0 {
+		t.Fatalf("timeouts must not count as failures, got %d", got)
+	}
+	if band := GetChannelHealthBand(7); band != BandHealthy {
+		t.Fatalf("channel with only timeouts must stay healthy, got %s", band)
+	}
+	// A real failure after timeouts still counts normally.
+	RecordChannelObservation(7, ChannelObservation{Kind: OutcomeServerError})
+	if got := GetConsecutiveChannelFailures(7); got != 1 {
+		t.Fatalf("server error after timeouts should count as 1, got %d", got)
 	}
 }

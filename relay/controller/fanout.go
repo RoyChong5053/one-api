@@ -86,9 +86,22 @@ func reportFanoutSubRequest(ctx context.Context, group, modelName string, channe
 	}
 	if err != nil {
 		monitor.Emit(channelId, false)
-		// Fan-out sub-requests carry the same health meaning as a full relay:
-		// a failure counts against the channel and can escalate to auto-disable.
-		kind, scoring := model.ClassifyRelayError(statusOfFanoutError(err), "", err.Error(), false)
+		status := statusOfFanoutError(err)
+		kind, scoring := model.ClassifyRelayError(status, "", err.Error(), false)
+		// A TIMEOUT is a capacity signal, not a dead node. On a local compute
+		// cluster "slow" means "busy computing" (or a batch bigger than one
+		// node can chew through in the timeout); treating it as a hard failure
+		// let a single 120-document rerank request disable every reranker
+		// channel at once. The fan-out dispatcher re-dispatches the timed-out
+		// slice to a channel that did answer, so the request still completes;
+		// RecordChannelObservation records the timeout for the dashboard without
+		// counting it toward the consecutive-failure counter, so it can never
+		// disable or suspend a channel. Only real faults (auth, connection
+		// errors, 5xx) trip the circuit breaker.
+		if kind == model.OutcomeTimeout {
+			model.RecordChannelObservation(channelId, model.ChannelObservation{Kind: model.OutcomeTimeout})
+			return
+		}
 		if !scoring {
 			kind = model.OutcomeClientError
 		}
@@ -503,22 +516,114 @@ type FanOutRerankResponse struct {
 	Usage    relaymodel.Usage
 }
 
+// rerankRoundsResult is returned by dispatchRerankRounds: nil means the
+// documents could not all be scored within the available channels.
+//
+// dispatchRerankRounds splits pending documents across the candidate channels
+// (by weight), runs one parallel round, then re-dispatches the documents whose
+// channel failed to the channels that actually answered. A channel that fails
+// is dropped for the rest of this request; a round in which every channel
+// fails ends the loop with nil. Each round therefore either empties pending
+// or removes at least one channel, so the loop runs at most len(channels)
+// rounds.
+func dispatchRerankRounds(
+	totalDocs int,
+	pendingDocs []string,
+	pendingIdx []int,
+	candidates []*model.Channel,
+	send func(round int, ch *model.Channel, docs []string, globalIdx []int) fanOutRerankResult,
+	report func(ch *model.Channel, r fanOutRerankResult),
+) []fanOutRerankResult {
+	pending := pendingDocs
+	idx := pendingIdx
+	healthy := candidates
+	var successful []fanOutRerankResult
+	round := 0
+	for len(pending) > 0 {
+		round++
+		if len(healthy) == 0 || round > len(candidates) {
+			return nil
+		}
+		splits := splitInputsByWeight(pending, healthy)
+		results := make([]fanOutRerankResult, len(healthy))
+		var wg sync.WaitGroup
+		for i, ch := range healthy {
+			split := splits[i]
+			if len(split.items) == 0 {
+				continue
+			}
+			docs := append([]string(nil), split.items...)
+			globalIdx := append([]int(nil), idx[split.offset:split.offset+len(split.items)]...)
+			wg.Add(1)
+			go func(slot int, channel *model.Channel, d []string, gi []int) {
+				defer wg.Done()
+				results[slot] = send(round, channel, d, gi)
+				if results[slot].channelId == 0 {
+					results[slot].channelId = channel.Id
+					results[slot].channelName = channel.Name
+					results[slot].docCount = len(d)
+				}
+			}(i, ch, docs, globalIdx)
+		}
+		wg.Wait()
+
+		nextPending := make([]string, 0)
+		nextIdx := make([]int, 0)
+		nextHealthy := make([]*model.Channel, 0, len(healthy))
+		for i, r := range results {
+			if len(splits[i].items) == 0 {
+				continue
+			}
+			if report != nil {
+				report(healthy[i], r)
+			}
+			split := splits[i]
+			if r.err != nil {
+				nextPending = append(nextPending, split.items...)
+				nextIdx = append(nextIdx, idx[split.offset:split.offset+len(split.items)]...)
+				continue
+			}
+			successful = append(successful, r)
+			nextHealthy = append(nextHealthy, healthy[i])
+		}
+		pending, idx, healthy = nextPending, nextIdx, nextHealthy
+	}
+	if len(successful) == 0 {
+		return nil
+	}
+	return successful
+}
+
 // TryFanOutRerank attempts to split a large rerank batch across multiple
-// channels for parallel processing. Returns nil if fan-out was not performed.
+// channels for parallel processing. It returns:
+//   - (nil, nil) when fan-out does not apply (small batch, <2 candidate
+//     channels) — the caller uses the normal single-channel path;
+//   - (resp, nil) when EVERY document was scored by some channel;
+//   - (nil, err) when fan-out applied but could not score every document.
+//
+// Correctness rules (learned from the 2026-12-21 incident where one 120-doc
+// request made all five rerank nodes time out, every channel got disabled and
+// the caller got a 500):
+//   - failed slices are re-dispatched to the channels that DID answer, round by
+//     round, instead of being dropped as "partial results";
+//   - the full batch is never re-sent to a single channel on failure (that is
+//     guaranteed to time out again, just slower);
+//   - a timeout is a capacity signal, not a dead channel: see
+//     reportFanoutSubRequest.
 func TryFanOutRerank(
 	c *gin.Context,
 	meta *metalib.Meta,
 	rerankRequest *relaymodel.RerankRequest,
-) *FanOutRerankResponse {
+) (*FanOutRerankResponse, error) {
 	if len(rerankRequest.Documents) < fanOutMinBatchSize() {
-		return nil
+		return nil, nil
 	}
 
 	group := c.GetString(ctxkey.Group)
 	modelName := rerankRequest.Model
 	channels, err := model.GetChannelsFromCache(group, modelName)
 	if err != nil || len(channels) < 2 {
-		return nil
+		return nil, nil
 	}
 
 	maxPriority := channels[0].GetPriority()
@@ -529,7 +634,7 @@ func TryFanOutRerank(
 		}
 	}
 	if len(candidateChannels) < 2 {
-		return nil
+		return nil, nil
 	}
 
 	lg := gmw.GetLogger(c)
@@ -537,64 +642,62 @@ func TryFanOutRerank(
 		zap.Int("document_count", len(rerankRequest.Documents)),
 		zap.Int("channels", len(candidateChannels)))
 
-	docSplits := splitInputsByWeight(rerankRequest.Documents, candidateChannels)
-
-	results := make([]fanOutRerankResult, len(candidateChannels))
-	var wg sync.WaitGroup
-
-	for i, ch := range candidateChannels {
-		wg.Add(1)
-		go func(idx int, channel *model.Channel) {
-			defer wg.Done()
-			start := time.Now()
-			results[idx] = fanOutRerankSingle(nil, c, meta, channel, rerankRequest, docSplits[idx].items, docSplits[idx].offset)
-			results[idx].channelId = channel.Id
-			results[idx].channelName = channel.Name
-			results[idx].docCount = len(docSplits[idx].items)
-			results[idx].latencyMs = time.Since(start).Milliseconds()
-		}(i, ch)
+	// pending holds the documents that still need a score, in original order.
+	pending := make([]string, len(rerankRequest.Documents))
+	pendingIdx := make([]int, len(rerankRequest.Documents))
+	for i, d := range rerankRequest.Documents {
+		pending[i] = d
+		pendingIdx[i] = i
 	}
-	wg.Wait()
-
-	// Keep results from successful sub-requests even if some failed; only fall
-	// back to the single-channel path when every sub-request failed.
-	// Each outcome is reported to the circuit breaker so an offline node is
-	// suspended instead of receiving slices on every request.
 	reportCtx := gmw.Ctx(c)
-	var successful []fanOutRerankResult
-	for _, r := range results {
-		reportFanoutSubRequest(reportCtx, group, modelName, r.channelId, r.err)
-		if r.err != nil {
-			lg.Warn("rerank fan-out sub-request failed, using partial results",
+	successful := dispatchRerankRounds(
+		len(rerankRequest.Documents),
+		pending,
+		pendingIdx,
+		candidateChannels,
+		func(round int, channel *model.Channel, docs []string, globalIdx []int) fanOutRerankResult {
+			start := time.Now()
+			r := fanOutRerankSingle(nil, c, meta, channel, rerankRequest, docs, globalIdx)
+			r.channelId = channel.Id
+			r.channelName = channel.Name
+			r.docCount = len(docs)
+			r.latencyMs = time.Since(start).Milliseconds()
+			return r
+		},
+		func(channel *model.Channel, r fanOutRerankResult) {
+			reportFanoutSubRequest(reportCtx, group, modelName, channel.Id, r.err)
+			if r.err != nil {
+				lg.Warn("rerank fan-out sub-request failed, re-dispatching its documents",
+					zap.Int("channel_id", r.channelId),
+					zap.String("channel_name", r.channelName),
+					zap.Int("doc_count", r.docCount),
+					zap.Int64("latency_ms", r.latencyMs),
+					zap.Error(r.err))
+				return
+			}
+			lg.Info("rerank fan-out sub-request completed",
 				zap.Int("channel_id", r.channelId),
 				zap.String("channel_name", r.channelName),
 				zap.Int("doc_count", r.docCount),
-				zap.Int64("latency_ms", r.latencyMs),
-				zap.Error(r.err))
-			continue
-		}
-		lg.Info("rerank fan-out sub-request completed",
-			zap.Int("channel_id", r.channelId),
-			zap.String("channel_name", r.channelName),
-			zap.Int("doc_count", r.docCount),
-			zap.Int64("latency_ms", r.latencyMs))
-		successful = append(successful, r)
-	}
-	if len(successful) == 0 {
-		lg.Warn("all rerank fan-out sub-requests failed, falling back to single channel")
-		return nil
+				zap.Int64("latency_ms", r.latencyMs))
+		},
+	)
+	if successful == nil {
+		return nil, errors.Errorf(
+			"rerank fan-out failed: could not score every document (%d documents, %d channels)",
+			len(rerankRequest.Documents), len(candidateChannels))
 	}
 
 	merged := mergeRerankResults(successful, rerankRequest.TopN)
 	return &FanOutRerankResponse{
 		Response: merged,
 		Usage:    merged["usage"].(relaymodel.Usage),
-	}
+	}, nil
 }
 
-// fanOutRerankSingle sends a rerank sub-request to a single channel. The offset
-// is the position of this channel's document slice in the original documents
-// array, so each returned index can be mapped back to the global array.
+// fanOutRerankSingle sends a rerank sub-request to a single channel.
+// globalIdx maps each document in this slice back to its position in the
+// original documents array, so each returned index is the caller's index.
 func fanOutRerankSingle(
 	_ context.Context,
 	originalCtx *gin.Context,
@@ -602,7 +705,7 @@ func fanOutRerankSingle(
 	channel *model.Channel,
 	origRequest *relaymodel.RerankRequest,
 	documents []string,
-	offset int,
+	globalIdx []int,
 ) fanOutRerankResult {
 	if len(documents) == 0 {
 		return fanOutRerankResult{}
@@ -610,6 +713,11 @@ func fanOutRerankSingle(
 
 	subRequest := origRequest.Clone()
 	subRequest.Documents = documents
+	// Ask for every document in this slice back (not the caller's top_n): the
+	// merged response is what trims to top_n, and a slice that only returned
+	// its local top-3 would silently leave the rest of its documents unscored.
+	all := len(documents)
+	subRequest.TopN = &all
 
 	subMeta := metalib.CloneMeta(origMeta, channel)
 
@@ -669,10 +777,22 @@ func fanOutRerankSingle(
 	if len(results) == 0 {
 		results = rerankResp.Data
 	}
+	if len(results) != len(documents) {
+		return fanOutRerankResult{
+			err: errors.Errorf("rerank channel returned %d results for %d documents", len(results), len(documents)),
+		}
+	}
 
-	// Map each result back to its original global position in the documents array.
+	// Map each result back to its original global position in the documents
+	// array; a local index outside this slice makes the response unusable.
 	for i := range results {
-		results[i].Index = offset + results[i].Index
+		local := results[i].Index
+		if local < 0 || local >= len(globalIdx) {
+			return fanOutRerankResult{
+				err: errors.Errorf("rerank channel returned out-of-range index %d for %d documents", local, len(documents)),
+			}
+		}
+		results[i].Index = globalIdx[local]
 	}
 
 	var usage relaymodel.Usage

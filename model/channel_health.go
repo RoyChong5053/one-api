@@ -165,6 +165,13 @@ func RecordChannelObservation(channelId int, obs ChannelObservation) {
 	case OutcomeClientError:
 		// A malformed request or the caller's own quota says nothing about
 		// the upstream, so it neither helps nor hurts the channel.
+	case OutcomeTimeout:
+		// A timeout means the node was busy/slow, not that it is dead: on a
+		// local compute cluster "slow is fine, just slower". It is recorded
+		// for diagnostics (samples) but does not increment the failure counter,
+		// so a capacity timeout can never cascade-disable the channel pool.
+		// one-api still fails over to a channel that can answer.
+		h.samples++
 	default:
 		h.consecutiveFailures++
 		h.samples++
