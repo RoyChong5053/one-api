@@ -370,6 +370,16 @@ func ClassifyRelayError(statusCode int, errCode string, errMessage string, isStr
 	if lowerCode == "insufficient_user_quota" {
 		return OutcomeClientError, false
 	}
+	// A compute node (modeldeck) that is saturated or cannot start the model
+	// right now answers 503 with code "deck_busy" + Retry-After. That is a
+	// capacity signal, not a fault: map it onto OutcomeTimeout, which is
+	// recorded for diagnostics but never counts toward channel disable.
+	lowerMsg := strings.ToLower(errMessage)
+	if lowerCode == "deck_busy" ||
+		strings.Contains(lowerMsg, "deck_busy") ||
+		strings.Contains(lowerMsg, "model busy:") {
+		return OutcomeTimeout, true
+	}
 
 	switch {
 	case statusCode == http.StatusUnauthorized || statusCode == http.StatusForbidden:
@@ -384,7 +394,6 @@ func ClassifyRelayError(statusCode int, errCode string, errMessage string, isStr
 
 	// A 200-class response can still signal a dead channel when the body
 	// carries a provider error object.
-	lowerMsg := strings.ToLower(errMessage)
 	switch {
 	case strings.Contains(lowerCode, "upstream_cut"):
 		return OutcomeStreamCut, true

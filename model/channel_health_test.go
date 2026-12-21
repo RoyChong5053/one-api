@@ -1,6 +1,7 @@
 package model
 
 import (
+	"net/http"
 	"testing"
 	"time"
 
@@ -160,5 +161,21 @@ func TestTimeoutsDoNotCount(t *testing.T) {
 	RecordChannelObservation(7, ChannelObservation{Kind: OutcomeServerError})
 	if got := GetConsecutiveChannelFailures(7); got != 1 {
 		t.Fatalf("server error after timeouts should count as 1, got %d", got)
+	}
+}
+
+// A modeldeck "busy/cannot start" 503 is a capacity signal: it must map to
+// the non-counting OutcomeTimeout so the node is not disabled for being busy.
+func TestDeckBusyIsCapacityNotFault(t *testing.T) {
+	kind, scoring := ClassifyRelayError(http.StatusServiceUnavailable, "deck_busy", "model busy: jina-rerank has 1/1 requests in flight", false)
+	if !scoring || kind != OutcomeTimeout {
+		t.Fatalf("deck_busy 503 => kind=%s scoring=%v, want timeout/true", kind, scoring)
+	}
+	resetChannelHealthForTest(t)
+	for i := 0; i < disableAfter()+2; i++ {
+		RecordChannelObservation(9, ChannelObservation{Kind: kind})
+	}
+	if got := GetConsecutiveChannelFailures(9); got != 0 {
+		t.Fatalf("deck_busy must never count toward disable, got %d failures", got)
 	}
 }
