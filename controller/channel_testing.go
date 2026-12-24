@@ -3,9 +3,11 @@ package controller
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"fmt"
 	"io"
+	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -20,6 +22,7 @@ import (
 	"github.com/Laisky/zap"
 	"github.com/gin-gonic/gin"
 
+	"github.com/Laisky/one-api/common/client"
 	"github.com/Laisky/one-api/common/config"
 	"github.com/Laisky/one-api/common/ctxkey"
 	"github.com/Laisky/one-api/common/helper"
@@ -91,6 +94,8 @@ func getChannelTestMode(channel *model.Channel) int {
 	hasChat := false
 	hasRerank := false
 	hasEmbed := false
+	hasSpeech := false
+	hasTranscription := false
 	for _, n := range names {
 		switch strings.ToLower(strings.TrimSpace(n)) {
 		case "chat_completions":
@@ -99,6 +104,10 @@ func getChannelTestMode(channel *model.Channel) int {
 			hasRerank = true
 		case "embeddings":
 			hasEmbed = true
+		case "audio_speech":
+			hasSpeech = true
+		case "audio_transcription", "audio_translation":
+			hasTranscription = true
 		}
 	}
 	if !hasChat {
@@ -107,6 +116,16 @@ func getChannelTestMode(channel *model.Channel) int {
 		}
 		if hasEmbed {
 			return relaymode.Embeddings
+		}
+		// Audio-only channels (TTS / ASR, e.g. modeldeck-backed local models)
+		// are probed with the matching audio endpoint. This sits behind the
+		// rerank/embeddings checks so channels that declare those keep their
+		// existing test behaviour.
+		if hasSpeech {
+			return relaymode.AudioSpeech
+		}
+		if hasTranscription {
+			return relaymode.AudioTranscription
 		}
 	}
 	return relaymode.ChatCompletions
@@ -716,6 +735,327 @@ func testEmbeddingChannel(ctx context.Context, channel *model.Channel, request *
 	return responseMessage, nil, nil
 }
 
+// audioTestResponseLimit caps how much of an audio probe response is read.
+// Probes synthesize/scribe a tiny payload, so a few MiB is generous; the cap
+// only exists so a misbehaving upstream cannot make the test read unbounded
+// bytes into memory.
+const audioTestResponseLimit = 4 << 20
+
+// audioTestTimeoutCap bounds audio channel probes. Local model cold starts
+// can take ~10s, so a couple of seconds is too tight, while the per-channel
+// relay_timeout_sec (e.g. 900s for long ASR audio) is tuned for real traffic
+// and would stall a bulk sweep if honored verbatim by a probe.
+const audioTestTimeoutCap = 60 * time.Second
+
+// audioTestTimeout resolves the upstream deadline for audio channel probes.
+// It follows the same precedence as relay requests (explicit per-channel
+// relay_timeout_sec, then the local-model profile, then the global relay
+// timeout) but is always capped at audioTestTimeoutCap so one wedged audio
+// channel cannot stall the test sweep.
+func audioTestTimeout(channel *model.Channel) time.Duration {
+	cfg, _ := channel.LoadConfig()
+	timeout := time.Duration(config.RelayTimeout) * time.Second
+	if channel.LocalModelEnabled() && config.LocalRelayTimeout > 0 {
+		timeout = time.Duration(config.LocalRelayTimeout) * time.Second
+	}
+	if cfg.RelayTimeoutSec > 0 {
+		timeout = time.Duration(cfg.RelayTimeoutSec) * time.Second
+	}
+	if timeout <= 0 || timeout > audioTestTimeoutCap {
+		timeout = audioTestTimeoutCap
+	}
+	return timeout
+}
+
+// resolveAudioTestModel picks the model to probe on an audio channel: the
+// requested model when the channel carries it, otherwise the first configured
+// model, then the channel's model_mapping — the same resolution order used by
+// the chat/rerank/embedding tests.
+func resolveAudioTestModel(channel *model.Channel, requested string) string {
+	resolved := strings.TrimSpace(requested)
+	if resolved == "" || !strings.Contains(channel.Models, resolved) {
+		modelNames := strings.Split(channel.Models, ",")
+		if len(modelNames) > 0 {
+			resolved = strings.TrimSpace(modelNames[0])
+		}
+	}
+	if mapping := channel.GetModelMapping(); mapping != nil && mapping[resolved] != "" {
+		resolved = mapping[resolved]
+	}
+	return resolved
+}
+
+// buildTestWAV returns a tiny valid WAV file (0.5s of silence, 16 kHz mono
+// 16-bit PCM) used to probe audio transcription channels. Silence keeps the
+// probe cheap and deterministic across whisper-family backends.
+func buildTestWAV() []byte {
+	const sampleRate = 16000
+	pcm := make([]byte, sampleRate) // 0.5s × 16kHz × 2 bytes/sample
+	var buf bytes.Buffer
+	buf.WriteString("RIFF")
+	buf.Write(binary.LittleEndian.AppendUint32(nil, uint32(36+len(pcm))))
+	buf.WriteString("WAVE")
+	buf.WriteString("fmt ")
+	buf.Write(binary.LittleEndian.AppendUint32(nil, 16)) // fmt chunk size
+	buf.Write(binary.LittleEndian.AppendUint16(nil, 1))  // PCM
+	buf.Write(binary.LittleEndian.AppendUint16(nil, 1))  // mono
+	buf.Write(binary.LittleEndian.AppendUint32(nil, sampleRate))
+	buf.Write(binary.LittleEndian.AppendUint32(nil, sampleRate*2)) // byte rate
+	buf.Write(binary.LittleEndian.AppendUint16(nil, 2))            // block align
+	buf.Write(binary.LittleEndian.AppendUint16(nil, 16))           // bits per sample
+	buf.WriteString("data")
+	buf.Write(binary.LittleEndian.AppendUint32(nil, uint32(len(pcm))))
+	buf.Write(pcm)
+	return buf.Bytes()
+}
+
+// extractUpstreamErrorMessage pulls a human-readable message out of an
+// upstream error body, understanding both the OpenAI error envelope
+// ({"error":{"message":...}}) and the plain-string form ({"error":"..."})
+// used by modeldeck and the local audio servers. Falls back to a truncated
+// raw body.
+func extractUpstreamErrorMessage(body []byte) string {
+	var envelope struct {
+		Error json.RawMessage `json:"error"`
+	}
+	if err := json.Unmarshal(body, &envelope); err == nil && len(envelope.Error) > 0 {
+		var msg string
+		if err := json.Unmarshal(envelope.Error, &msg); err == nil && strings.TrimSpace(msg) != "" {
+			return msg
+		}
+		var obj struct {
+			Message string `json:"message"`
+		}
+		if err := json.Unmarshal(envelope.Error, &obj); err == nil && strings.TrimSpace(obj.Message) != "" {
+			return obj.Message
+		}
+	}
+	s := strings.TrimSpace(string(body))
+	if s == "" {
+		return ""
+	}
+	const limit = 200
+	if len(s) > limit {
+		s = s[:limit] + "..."
+	}
+	return s
+}
+
+// audioTestHTTPClient returns the shared relay HTTP client, falling back to
+// the default client if it has not been initialized yet.
+func audioTestHTTPClient() *http.Client {
+	if client.HTTPClient != nil {
+		return client.HTTPClient
+	}
+	return http.DefaultClient
+}
+
+// testAudioSpeechChannel probes a TTS channel with a minimal /v1/audio/speech
+// request. It mirrors the production relay path (RelayAudioHelper forwards
+// audio requests as-is, without the adaptor), so the probe exercises exactly
+// what real traffic exercises: base URL + Bearer channel key + JSON body.
+func testAudioSpeechChannel(ctx context.Context, channel *model.Channel, modelName string) (responseMessage string, err error, openaiErr *relaymodel.Error) {
+	lg := gmw.GetLogger(ctx)
+	startTime := time.Now()
+
+	requestedModel := strings.TrimSpace(modelName)
+	resolvedModel := resolveAudioTestModel(channel, requestedModel)
+	if resolvedModel == "" {
+		err = errors.New("channel has no models configured")
+		return "", err, nil
+	}
+
+	fullURL := openai.GetFullRequestURL(channel.GetBaseURL(), "/v1/audio/speech", channel.Type)
+	lg.Debug("prepare audio speech test request",
+		zap.Int("channel_id", channel.Id),
+		zap.String("upstream_url", fullURL),
+		zap.String("resolved_model", resolvedModel),
+	)
+
+	payload, marshalErr := json.Marshal(map[string]any{
+		"model": resolvedModel,
+		// "alloy" is the OpenAI-standard voice name; local servers that do
+		// not know it (kokoro, edge-tts) fall back to their configured
+		// default voice, so the probe works across heterogeneous backends.
+		"input": "Hello, this is a connectivity test.",
+		"voice": "alloy",
+	})
+	if marshalErr != nil {
+		return "", errors.Wrap(marshalErr, "failed to marshal audio speech test request"), nil
+	}
+
+	defer func() {
+		logContent := fmt.Sprintf("test channel %s succeed，response: %s", channel.Name, responseMessage)
+		if err != nil || openaiErr != nil {
+			msg := ""
+			if err != nil {
+				msg = err.Error()
+			} else if openaiErr != nil {
+				msg = openaiErr.Message
+			}
+			logContent = fmt.Sprintf("test channel %s failed, error: %s", channel.Name, msg)
+		}
+		testLog := &model.Log{
+			ChannelId:       channel.Id,
+			ModelName:       resolvedModel,
+			OriginModelName: requestedModel,
+			Content:         logContent,
+			ElapsedTime:     helper.CalcElapsedTime(startTime),
+		}
+		go model.RecordTestLog(ctx, testLog)
+	}()
+
+	reqCtx, cancel := context.WithTimeout(ctx, audioTestTimeout(channel))
+	defer cancel()
+	req, reqErr := http.NewRequestWithContext(reqCtx, http.MethodPost, fullURL, bytes.NewReader(payload))
+	if reqErr != nil {
+		return "", errors.Wrap(reqErr, "failed to create audio speech test request"), nil
+	}
+	req.Header.Set("Authorization", "Bearer "+channel.Key)
+	req.Header.Set("Content-Type", "application/json")
+
+	resp, doErr := audioTestHTTPClient().Do(req)
+	if doErr != nil {
+		return "", errors.Wrap(doErr, "failed to do audio speech test request"), nil
+	}
+	defer resp.Body.Close()
+
+	body, readErr := io.ReadAll(io.LimitReader(resp.Body, audioTestResponseLimit))
+	if readErr != nil {
+		return "", errors.Wrap(readErr, "failed to read audio speech test response"), nil
+	}
+	if resp.StatusCode != http.StatusOK {
+		errText := fmt.Sprintf("http status code: [%d]", resp.StatusCode)
+		if msg := extractUpstreamErrorMessage(body); msg != "" {
+			errText += ", error message: " + msg
+		}
+		return "", errors.New(errText), nil
+	}
+	if len(body) == 0 {
+		return "", errors.New("audio speech response body is empty"), nil
+	}
+	responseMessage = fmt.Sprintf("audio_speech ok (%d bytes, content-type: %s)", len(body), resp.Header.Get("Content-Type"))
+	lg.Debug("testing audio speech channel response",
+		zap.Int("channel_id", channel.Id),
+		zap.Int("status", resp.StatusCode),
+		zap.Int("response_bytes", len(body)))
+	return responseMessage, nil, nil
+}
+
+// testAudioTranscriptionChannel probes an ASR channel with a minimal
+// /v1/audio/transcriptions multipart request carrying a 0.5s silent WAV.
+// The model form field is included because modeldeck (and some local
+// servers) route requests by it.
+func testAudioTranscriptionChannel(ctx context.Context, channel *model.Channel, modelName string) (responseMessage string, err error, openaiErr *relaymodel.Error) {
+	lg := gmw.GetLogger(ctx)
+	startTime := time.Now()
+
+	requestedModel := strings.TrimSpace(modelName)
+	resolvedModel := resolveAudioTestModel(channel, requestedModel)
+	if resolvedModel == "" {
+		err = errors.New("channel has no models configured")
+		return "", err, nil
+	}
+
+	fullURL := openai.GetFullRequestURL(channel.GetBaseURL(), "/v1/audio/transcriptions", channel.Type)
+	lg.Debug("prepare audio transcription test request",
+		zap.Int("channel_id", channel.Id),
+		zap.String("upstream_url", fullURL),
+		zap.String("resolved_model", resolvedModel),
+	)
+
+	var body bytes.Buffer
+	writer := multipart.NewWriter(&body)
+	if wErr := writer.WriteField("model", resolvedModel); wErr != nil {
+		return "", errors.Wrap(wErr, "failed to build audio transcription test request"), nil
+	}
+	part, wErr := writer.CreateFormFile("file", "test.wav")
+	if wErr != nil {
+		return "", errors.Wrap(wErr, "failed to build audio transcription test request"), nil
+	}
+	if _, wErr = part.Write(buildTestWAV()); wErr != nil {
+		return "", errors.Wrap(wErr, "failed to write test wav payload"), nil
+	}
+	if wErr = writer.Close(); wErr != nil {
+		return "", errors.Wrap(wErr, "failed to finalize audio transcription test request"), nil
+	}
+
+	defer func() {
+		logContent := fmt.Sprintf("test channel %s succeed，response: %s", channel.Name, responseMessage)
+		if err != nil || openaiErr != nil {
+			msg := ""
+			if err != nil {
+				msg = err.Error()
+			} else if openaiErr != nil {
+				msg = openaiErr.Message
+			}
+			logContent = fmt.Sprintf("test channel %s failed, error: %s", channel.Name, msg)
+		}
+		testLog := &model.Log{
+			ChannelId:       channel.Id,
+			ModelName:       resolvedModel,
+			OriginModelName: requestedModel,
+			Content:         logContent,
+			ElapsedTime:     helper.CalcElapsedTime(startTime),
+		}
+		go model.RecordTestLog(ctx, testLog)
+	}()
+
+	reqCtx, cancel := context.WithTimeout(ctx, audioTestTimeout(channel))
+	defer cancel()
+	req, reqErr := http.NewRequestWithContext(reqCtx, http.MethodPost, fullURL, bytes.NewReader(body.Bytes()))
+	if reqErr != nil {
+		return "", errors.Wrap(reqErr, "failed to create audio transcription test request"), nil
+	}
+	req.Header.Set("Authorization", "Bearer "+channel.Key)
+	req.Header.Set("Content-Type", writer.FormDataContentType())
+
+	resp, doErr := audioTestHTTPClient().Do(req)
+	if doErr != nil {
+		return "", errors.Wrap(doErr, "failed to do audio transcription test request"), nil
+	}
+	defer resp.Body.Close()
+
+	respBody, readErr := io.ReadAll(io.LimitReader(resp.Body, audioTestResponseLimit))
+	if readErr != nil {
+		return "", errors.Wrap(readErr, "failed to read audio transcription test response"), nil
+	}
+	if resp.StatusCode != http.StatusOK {
+		errText := fmt.Sprintf("http status code: [%d]", resp.StatusCode)
+		if msg := extractUpstreamErrorMessage(respBody); msg != "" {
+			errText += ", error message: " + msg
+		}
+		return "", errors.New(errText), nil
+	}
+	responseMessage = formatTranscriptionTestResult(respBody)
+	lg.Debug("testing audio transcription channel response",
+		zap.Int("channel_id", channel.Id),
+		zap.Int("status", resp.StatusCode),
+		zap.Int("response_bytes", len(respBody)))
+	return responseMessage, nil, nil
+}
+
+// formatTranscriptionTestResult summarizes a transcription probe response:
+// OpenAI-style JSON ({"text": ...}) is reported with a text snippet, any
+// other body is reported by size.
+func formatTranscriptionTestResult(body []byte) string {
+	var parsed struct {
+		Text string `json:"text"`
+	}
+	if err := json.Unmarshal(body, &parsed); err == nil {
+		text := strings.TrimSpace(parsed.Text)
+		if text == "" {
+			return "audio_transcription ok (empty transcript)"
+		}
+		const snippetLimit = 60
+		if runes := []rune(text); len(runes) > snippetLimit {
+			text = string(runes[:snippetLimit]) + "..."
+		}
+		return fmt.Sprintf("audio_transcription ok (text: %q)", text)
+	}
+	return fmt.Sprintf("audio_transcription ok (%d bytes)", len(body))
+}
+
 // responseStatus returns the response status code or zero when the response is nil.
 func responseStatus(resp *http.Response) int {
 	if resp == nil {
@@ -781,6 +1121,10 @@ func TestChannel(c *gin.Context) {
 	case relaymode.Embeddings:
 		embedReq := buildEmbeddingTestRequest(modelName)
 		responseMessage, err, openaiErr = testEmbeddingChannel(ctx, channel, embedReq)
+	case relaymode.AudioSpeech:
+		responseMessage, err, openaiErr = testAudioSpeechChannel(ctx, channel, modelName)
+	case relaymode.AudioTranscription:
+		responseMessage, err, openaiErr = testAudioTranscriptionChannel(ctx, channel, modelName)
 	default:
 		testRequest := buildTestRequest(modelName)
 		responseMessage, err, openaiErr = testChannel(ctx, channel, testRequest, nil)
@@ -869,6 +1213,10 @@ func testChannels(ctx context.Context, notify bool, scope string) error {
 			case relaymode.Embeddings:
 				embedReq := buildEmbeddingTestRequest(chosenModel)
 				_, err, openaiErr = testEmbeddingChannel(ctx, channel, embedReq)
+			case relaymode.AudioSpeech:
+				_, err, openaiErr = testAudioSpeechChannel(ctx, channel, chosenModel)
+			case relaymode.AudioTranscription:
+				_, err, openaiErr = testAudioTranscriptionChannel(ctx, channel, chosenModel)
 			default:
 				testRequest := buildTestRequest(chosenModel)
 				_, err, openaiErr = testChannel(ctx, channel, testRequest, nil)
