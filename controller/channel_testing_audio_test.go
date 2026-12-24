@@ -113,15 +113,16 @@ func TestBuildTestWAV(t *testing.T) {
 
 // TestAudioTestTimeout verifies probes always get a sane, bounded deadline:
 // long per-channel relay_timeout_sec values (tuned for real audio traffic)
-// are clamped so a wedged channel cannot stall a bulk sweep.
+// are clamped so a wedged channel cannot stall a bulk sweep, while the clamp
+// still matches the tolerance real audio traffic gets (5 min).
 func TestAudioTestTimeout(t *testing.T) {
 	t.Parallel()
-	require.Equal(t, 60*time.Second, audioTestTimeout(&model.Channel{Config: `{"relay_timeout_sec":900}`}))
+	require.Equal(t, 5*time.Minute, audioTestTimeout(&model.Channel{Config: `{"relay_timeout_sec":900}`}))
 	require.Equal(t, 30*time.Second, audioTestTimeout(&model.Channel{Config: `{"relay_timeout_sec":30}`}))
 	for _, cfg := range []string{"", `{"local_model":true}`, `{"local_model":true,"relay_timeout_sec":900}`} {
 		got := audioTestTimeout(&model.Channel{Config: cfg})
 		require.Greater(t, got, time.Duration(0))
-		require.LessOrEqual(t, got, 60*time.Second)
+		require.LessOrEqual(t, got, 5*time.Minute)
 	}
 }
 

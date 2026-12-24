@@ -741,11 +741,16 @@ func testEmbeddingChannel(ctx context.Context, channel *model.Channel, request *
 // bytes into memory.
 const audioTestResponseLimit = 4 << 20
 
-// audioTestTimeoutCap bounds audio channel probes. Local model cold starts
-// can take ~10s, so a couple of seconds is too tight, while the per-channel
-// relay_timeout_sec (e.g. 900s for long ASR audio) is tuned for real traffic
-// and would stall a bulk sweep if honored verbatim by a probe.
-const audioTestTimeoutCap = 60 * time.Second
+// audioTestTimeoutCap bounds audio channel probes at the tolerance real audio
+// traffic gets: RelayAudioHelper falls back to a 5-minute deadline when
+// RELAY_TIMEOUT is unset, and deployments typically configure RELAY_TIMEOUT
+// to a similar value. A probe must not be stricter than the traffic it
+// validates — weak local audio nodes (e.g. int4-quantized ASR on old
+// hardware) can take minutes to cold-load a model, and a too-tight probe cap
+// would fail (and auto-disable, when enabled) perfectly healthy channels.
+// The cap still bounds the bulk sweep: a wedged channel costs at most 5 min
+// instead of the unbounded per-channel relay_timeout_sec.
+const audioTestTimeoutCap = 5 * time.Minute
 
 // audioTestTimeout resolves the upstream deadline for audio channel probes.
 // It follows the same precedence as relay requests (explicit per-channel
