@@ -116,17 +116,3 @@ var embeddingModels = map[string]adaptor.ModelConfig{
 		Description:     "Embedding-2: V2 text embedding model with 8K context.",
 	},
 }
-
-// ocrModels enumerates Zhipu's layout-aware OCR/document parsing models.
-var ocrModels = map[string]adaptor.ModelConfig{
-	"glm-ocr": {
-		Ratio:            0.2 * ratio.MilliTokensRmb,
-		CompletionRatio:  1,
-		ContextLength:    8192,
-		MaxOutputTokens:  4096,
-		InputModalities:  []string{"image", "file"},
-		OutputModalities: textOutput(),
-		HuggingFaceID:    "zai-org/GLM-OCR",
-		Description:      "GLM-OCR: layout-aware OCR for images and PDFs (single image <=10MB, PDF <=50MB, 100 pages).",
-	},
-}

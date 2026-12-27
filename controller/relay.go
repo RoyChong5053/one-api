@@ -57,8 +57,8 @@ func relayHelper(c *gin.Context, relayMode int) *model.ErrorWithStatusCode {
 		err = rcontroller.RelayRerankHelper(c)
 	case relaymode.Videos:
 		err = rcontroller.RelayVideoHelper(c)
-	case relaymode.OCR:
-		err = rcontroller.RelayOCRHelper(c)
+	case relaymode.FFmpeg:
+		err = rcontroller.RelayFFmpegHelper(c)
 	default:
 		err = rcontroller.RelayTextHelper(c)
 	}

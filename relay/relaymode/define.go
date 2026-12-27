@@ -23,8 +23,10 @@ const (
 	Realtime
 	// Videos handles OpenAI video generation endpoints (e.g., /v1/videos)
 	Videos
-	// OCR handles document OCR / layout parsing endpoints (e.g., /v1/layout_parsing)
-	OCR
+	// FFmpeg handles image transcoding requests (e.g., /v1/ffmpeg). The body
+	// is passed through untouched to the upstream ffmpeg worker; only the
+	// "model" field is inspected for routing (model = capability label).
+	FFmpeg
 )
 
 func String(mode int) string {
@@ -61,8 +63,8 @@ func String(mode int) string {
 		return "realtime"
 	case Videos:
 		return "video"
-	case OCR:
-		return "ocr"
+	case FFmpeg:
+		return "ffmpeg"
 	default:
 		return "unknown"
 	}

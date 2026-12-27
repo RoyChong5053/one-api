@@ -395,7 +395,7 @@ func TestChannelSupportsEndpoint(t *testing.T) {
 		require.True(t, channelSupportsEndpoint(channel, 0), "unknown relay mode should be allowed")
 	})
 
-	t.Run("default_endpoints_zhipu_supports_ocr", func(t *testing.T) {
+	t.Run("default_endpoints_zhipu_no_ffmpeg", func(t *testing.T) {
 		t.Parallel()
 		channel := &model.Channel{
 			Id:     5,
@@ -403,14 +403,14 @@ func TestChannelSupportsEndpoint(t *testing.T) {
 			Config: "",
 		}
 
-		// Zhipu should support OCR by default
-		require.True(t, channelSupportsEndpoint(channel, int(channeltype.EndpointOCR)), "Zhipu should support OCR by default")
+		// Zhipu does not serve the ffmpeg endpoint by default
+		require.False(t, channelSupportsEndpoint(channel, int(channeltype.EndpointFFmpeg)), "Zhipu should NOT support ffmpeg by default")
 
 		// Zhipu should also support chat completions
 		require.True(t, channelSupportsEndpoint(channel, 1), "Zhipu should support chat completions")
 	})
 
-	t.Run("openai_does_not_support_ocr_by_default", func(t *testing.T) {
+	t.Run("openai_does_not_support_ffmpeg_by_default", func(t *testing.T) {
 		t.Parallel()
 		channel := &model.Channel{
 			Id:     6,
@@ -418,23 +418,23 @@ func TestChannelSupportsEndpoint(t *testing.T) {
 			Config: "",
 		}
 
-		require.False(t, channelSupportsEndpoint(channel, int(channeltype.EndpointOCR)), "OpenAI should NOT support OCR by default")
+		require.False(t, channelSupportsEndpoint(channel, int(channeltype.EndpointFFmpeg)), "OpenAI should NOT support ffmpeg by default")
 	})
 
-	t.Run("custom_endpoints_with_ocr", func(t *testing.T) {
+	t.Run("custom_endpoints_with_ffmpeg", func(t *testing.T) {
 		t.Parallel()
 		channel := &model.Channel{
 			Id:     7,
 			Type:   channeltype.OpenAI,
-			Config: `{"supported_endpoints": ["chat_completions", "ocr"]}`,
+			Config: `{"supported_endpoints": ["chat_completions", "ffmpeg"]}`,
 		}
 
-		require.True(t, channelSupportsEndpoint(channel, int(channeltype.EndpointOCR)), "custom config with ocr should support OCR")
+		require.True(t, channelSupportsEndpoint(channel, int(channeltype.EndpointFFmpeg)), "custom config with ffmpeg should support ffmpeg")
 		require.True(t, channelSupportsEndpoint(channel, 1), "custom config should support chat_completions")
 		require.False(t, channelSupportsEndpoint(channel, 3), "custom config should NOT support embeddings")
 	})
 
-	t.Run("custom_endpoints_without_ocr", func(t *testing.T) {
+	t.Run("custom_endpoints_without_ffmpeg", func(t *testing.T) {
 		t.Parallel()
 		channel := &model.Channel{
 			Id:     8,
@@ -442,7 +442,7 @@ func TestChannelSupportsEndpoint(t *testing.T) {
 			Config: `{"supported_endpoints": ["chat_completions", "embeddings"]}`,
 		}
 
-		require.False(t, channelSupportsEndpoint(channel, int(channeltype.EndpointOCR)), "Zhipu with custom config excluding OCR should NOT support OCR")
+		require.False(t, channelSupportsEndpoint(channel, int(channeltype.EndpointFFmpeg)), "Zhipu with custom config excluding ffmpeg should NOT support ffmpeg")
 	})
 }
 

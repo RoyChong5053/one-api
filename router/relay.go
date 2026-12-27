@@ -88,6 +88,8 @@ func SetRelayRouter(router *gin.Engine) {
 	relayV1Router.POST("/audio/transcriptions", controller.Relay)
 	relayV1Router.POST("/audio/translations", controller.Relay)
 	relayV1Router.POST("/audio/speech", controller.Relay)
+	// FFmpeg image transcoding (custom endpoint; body passed through to worker)
+	relayV1Router.POST("/ffmpeg", controller.Relay)
 	relayV1Router.GET("/files", controller.RelayNotImplemented)
 	relayV1Router.POST("/files", controller.RelayNotImplemented)
 	relayV1Router.DELETE("/files/:id", controller.RelayNotImplemented)
@@ -131,10 +133,4 @@ func SetRelayRouter(router *gin.Engine) {
 	relayV2Router := router.Group("/v2")
 	relayV2Router.Use(relayMws...)
 	relayV2Router.POST("/rerank", controller.Relay)
-
-	// -------------------------------------
-	// Zhipu-compatible OCR endpoint: /api/paas/v4/layout_parsing
-	relayZhipuRouter := router.Group("/api/paas/v4")
-	relayZhipuRouter.Use(relayMws...)
-	relayZhipuRouter.POST("/layout_parsing", controller.Relay)
 }

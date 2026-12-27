@@ -41,11 +41,6 @@ func (a *Adaptor) GetRequestURL(meta *meta.Meta) (string, error) {
 		return fmt.Sprintf("%s/api/paas/v4/images/generations", meta.BaseURL), nil
 	case relaymode.Embeddings:
 		return fmt.Sprintf("%s/api/paas/v4/embeddings", meta.BaseURL), nil
-	case relaymode.OCR:
-		return fmt.Sprintf("%s/api/paas/v4/layout_parsing", meta.BaseURL), nil
-	}
-	if isOCRModel(meta.ActualModelName) {
-		return fmt.Sprintf("%s/api/paas/v4/layout_parsing", meta.BaseURL), nil
 	}
 	a.SetVersionByModeName(meta.ActualModelName)
 	if a.APIVersion == "v4" {
@@ -77,10 +72,6 @@ func (a *Adaptor) ConvertRequest(c *gin.Context, relayMode int, request *model.G
 		}
 		return baiduEmbeddingRequest, nil
 	default:
-		if isOCRModel(request.Model) {
-			return ConvertOCRRequest(*request)
-		}
-
 		// TopP [0.0, 1.0]
 		request.TopP = helper.Float64PtrMax(request.TopP, 1)
 		request.TopP = helper.Float64PtrMin(request.TopP, 0)
@@ -274,10 +265,6 @@ func (a *Adaptor) DoResponse(c *gin.Context, resp *http.Response, meta *meta.Met
 		err, usage = openai.ImageHandler(c, resp)
 		return
 	}
-	if isOCRModel(meta.ActualModelName) {
-		err, usage = OCRHandler(c, resp, meta.ActualModelName)
-		return
-	}
 	if a.APIVersion == "v4" {
 		return a.DoResponseV4(c, resp, meta)
 	}
@@ -340,27 +327,4 @@ func (a *Adaptor) GetCompletionRatio(modelName string) float64 {
 // DefaultToolingConfig returns Zhipu tooling defaults (search tool tiers and rates).
 func (a *Adaptor) DefaultToolingConfig() adaptor.ChannelToolConfig {
 	return ZhipuToolingDefaults
-}
-
-// ConvertOCRRequest converts the user-facing OCR request to the Zhipu-native format.
-func (a *Adaptor) ConvertOCRRequest(_ *gin.Context, request *model.OCRRequest) (any, error) {
-	if request == nil {
-		return nil, errors.New("OCR request is nil")
-	}
-	return &OCRRequest{
-		Model:                   request.Model,
-		File:                    request.File,
-		RequestID:               request.RequestID,
-		UserID:                  request.UserID,
-		ReturnCropImages:        request.ReturnCropImages,
-		NeedLayoutVisualization: request.NeedLayoutVisualization,
-		StartPageID:             request.StartPageID,
-		EndPageID:               request.EndPageID,
-	}, nil
-}
-
-// DoOCRResponse handles the upstream OCR response and writes the result to the client.
-func (a *Adaptor) DoOCRResponse(c *gin.Context, resp *http.Response, meta *meta.Meta) (usage *model.Usage, err *model.ErrorWithStatusCode) {
-	err, usage = OCRHandler(c, resp, meta.ActualModelName)
-	return
 }

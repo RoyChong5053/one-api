@@ -180,15 +180,17 @@ wscat -c "wss://api.example.com/v1/realtime?model=gpt-4o-realtime-preview" \\
     "duration": 5
   }'`,
   },
-  ocr: {
+  ffmpeg: {
     description:
-      'The OCR / Layout Parsing API extracts text and layout information from documents and images. Upload a file URL and receive structured markdown results. Powered by Zhipu GLM-OCR.',
-    curlExample: `curl https://oneapi.laisky.com/api/paas/v4/layout_parsing \\
+      'The FFmpeg Image Transcoding API converts images (webp/avif/jpg/png) on stateless ffmpeg worker channels. Send base64 image data and conversion parameters; the response is passed through verbatim. The model field acts as a capability label (ffmpeg-webp, ffmpeg-avif, ...).',
+    curlExample: `curl https://oneapi.laisky.com/v1/ffmpeg \\
   -H "Content-Type: application/json" \\
   -H "Authorization: Bearer YOUR_API_KEY" \\
   -d '{
-    "model": "glm-ocr",
-    "file": "https://example.com/document.pdf"
+    "model": "ffmpeg-avif",
+    "op": "convert",
+    "input": {"name": "IMG_001.jpg", "data_b64": "<base64>"},
+    "params": {"format": "avif", "quality": 28, "speed": 4}
   }'`,
   },
 };

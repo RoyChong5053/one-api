@@ -78,7 +78,6 @@ var ModelRatios = mergeModelRatios(
 	imageGenerationModels,
 	utilityModels,
 	embeddingModels,
-	ocrModels,
 	legacyModels,
 )
 

@@ -233,74 +233,74 @@ func TestTogetherAISupportsDocumentedOpenAICompatibleEndpoints(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
-// OCR Endpoint Tests
+// FFmpeg Endpoint Tests
 // ---------------------------------------------------------------------------
 
-func TestZhipuSupportsOCR(t *testing.T) {
+func TestZhipuDoesNotSupportFFmpeg(t *testing.T) {
 	t.Parallel()
 	endpoints := DefaultEndpointsForChannelType(Zhipu)
-	require.Contains(t, endpoints, EndpointOCR, "Zhipu should support OCR endpoint")
+	require.NotContains(t, endpoints, EndpointFFmpeg, "Zhipu should NOT support ffmpeg endpoint")
 }
 
-func TestOpenAIDoesNotSupportOCR(t *testing.T) {
+func TestOpenAIDoesNotSupportFFmpeg(t *testing.T) {
 	t.Parallel()
 	endpoints := DefaultEndpointsForChannelType(OpenAI)
-	require.NotContains(t, endpoints, EndpointOCR, "OpenAI should NOT support OCR endpoint")
+	require.NotContains(t, endpoints, EndpointFFmpeg, "OpenAI should NOT support ffmpeg endpoint")
 }
 
-func TestOCREndpointNameConversion(t *testing.T) {
+func TestFFmpegEndpointNameConversion(t *testing.T) {
 	t.Parallel()
 
-	id := EndpointNameToID("ocr")
-	require.Equal(t, EndpointOCR, id, "ocr name should map to EndpointOCR")
+	id := EndpointNameToID("ffmpeg")
+	require.Equal(t, EndpointFFmpeg, id, "ffmpeg name should map to EndpointFFmpeg")
 
-	name := EndpointIDToName(EndpointOCR)
-	require.Equal(t, "ocr", name, "EndpointOCR should map to ocr name")
+	name := EndpointIDToName(EndpointFFmpeg)
+	require.Equal(t, "ffmpeg", name, "EndpointFFmpeg should map to ffmpeg name")
 }
 
-func TestOCRRelayModeToEndpointName(t *testing.T) {
+func TestFFmpegRelayModeToEndpointName(t *testing.T) {
 	t.Parallel()
-	require.Equal(t, "ocr", RelayModeToEndpointName(relaymode.OCR))
+	require.Equal(t, "ffmpeg", RelayModeToEndpointName(relaymode.FFmpeg))
 }
 
-func TestOCREndpointInAllEndpoints(t *testing.T) {
+func TestFFmpegEndpointInAllEndpoints(t *testing.T) {
 	t.Parallel()
 	all := AllEndpoints()
 	found := false
 	for _, ep := range all {
-		if ep.ID == EndpointOCR {
+		if ep.ID == EndpointFFmpeg {
 			found = true
-			assert.Equal(t, "ocr", ep.Name)
-			assert.Contains(t, ep.Path, "layout_parsing")
+			assert.Equal(t, "ffmpeg", ep.Name)
+			assert.Equal(t, "/v1/ffmpeg", ep.Path)
 			break
 		}
 	}
-	require.True(t, found, "OCR endpoint should be in AllEndpoints()")
+	require.True(t, found, "ffmpeg endpoint should be in AllEndpoints()")
 }
 
-func TestIsEndpointSupportedOCR(t *testing.T) {
+func TestIsEndpointSupportedFFmpeg(t *testing.T) {
 	t.Parallel()
-	withOCR := []Endpoint{EndpointChatCompletions, EndpointOCR}
-	withoutOCR := []Endpoint{EndpointChatCompletions, EndpointEmbeddings}
+	withFFmpeg := []Endpoint{EndpointChatCompletions, EndpointFFmpeg}
+	withoutFFmpeg := []Endpoint{EndpointChatCompletions, EndpointEmbeddings}
 
-	require.True(t, IsEndpointSupported(relaymode.OCR, withOCR))
-	require.False(t, IsEndpointSupported(relaymode.OCR, withoutOCR))
+	require.True(t, IsEndpointSupported(relaymode.FFmpeg, withFFmpeg))
+	require.False(t, IsEndpointSupported(relaymode.FFmpeg, withoutFFmpeg))
 }
 
-func TestParseEndpointListIncludesOCR(t *testing.T) {
+func TestParseEndpointListIncludesFFmpeg(t *testing.T) {
 	t.Parallel()
-	names := []string{"chat_completions", "ocr", "invalid"}
+	names := []string{"chat_completions", "ffmpeg", "invalid"}
 	endpoints := ParseEndpointList(names)
 
 	require.Len(t, endpoints, 2)
 	require.Contains(t, endpoints, EndpointChatCompletions)
-	require.Contains(t, endpoints, EndpointOCR)
+	require.Contains(t, endpoints, EndpointFFmpeg)
 }
 
 func TestZhipuDefaultEndpointNames(t *testing.T) {
 	t.Parallel()
 	names := DefaultEndpointNamesForChannelType(Zhipu)
-	require.Contains(t, names, "ocr", "Zhipu default endpoint names should include ocr")
+	require.NotContains(t, names, "ffmpeg", "Zhipu default endpoint names should NOT include ffmpeg")
 	require.Contains(t, names, "chat_completions")
 	require.Contains(t, names, "embeddings")
 }
