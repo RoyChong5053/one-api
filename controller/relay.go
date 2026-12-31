@@ -665,6 +665,24 @@ func isAdaptorInternalError(err *model.ErrorWithStatusCode) bool {
 	return false
 }
 
+// isCapacitySignalError reports whether a relay failure is an upstream capacity
+// signal (for example modeldeck's 503 deck_busy / "model busy: ...") rather
+// than a broken channel. Capacity signals are recorded for diagnostics but must
+// never suspend or disable the channel: one-api already retries another
+// channel, and parking every busy node during a burst drains the whole pool.
+func isCapacitySignalError(err *model.ErrorWithStatusCode) bool {
+	if err == nil {
+		return false
+	}
+	kind, _ := dbmodel.ClassifyRelayError(
+		err.StatusCode,
+		fmt.Sprint(err.Code),
+		err.Message,
+		false,
+	)
+	return kind == dbmodel.OutcomeTimeout
+}
+
 // upstreamSuggestsRetry detects whether the upstream error response indicates that the
 // request should be retried. When this returns true, one-api should NOT suspend the
 // ability or channel, as the upstream is signaling a transient issue rather than a
@@ -1010,6 +1028,20 @@ func processChannelRelayError(ctx context.Context, params processChannelRelayErr
 	// disabling or suspending — one-api already tries the next channel.
 	if hardDown {
 		lg.Warn("upstream did not answer before the deadline (capacity/timeout, channel stays in rotation)",
+			appendRelayFailureFields(params, zap.Error(params.Err.RawError))...,
+		)
+		dbmodel.RecordChannelObservation(params.ChannelId, dbmodel.ChannelObservation{Kind: dbmodel.OutcomeTimeout})
+		monitor.Emit(params.ChannelId, false)
+		return
+	}
+
+	// A busy/saturated upstream (modeldeck 503 deck_busy) is a capacity
+	// signal, not a dead channel. Park it here and a burst of concurrent
+	// requests walks through every channel in seconds until the pool is empty
+	// and callers get "No available channels". Leave it in rotation; the
+	// current request still fails over to another channel.
+	if isCapacitySignalError(&params.Err) {
+		lg.Warn("upstream capacity signal (busy/saturated, channel stays in rotation)",
 			appendRelayFailureFields(params, zap.Error(params.Err.RawError))...,
 		)
 		dbmodel.RecordChannelObservation(params.ChannelId, dbmodel.ChannelObservation{Kind: dbmodel.OutcomeTimeout})

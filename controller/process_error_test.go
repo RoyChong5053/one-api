@@ -304,3 +304,62 @@ func TestProcessError_UserOriginatedPolicy(t *testing.T) {
 		require.False(t, gotAuthSuspension, "user-originated error must not enter auth suspension path")
 	})
 }
+
+// A 503 capacity signal from modeldeck (deck_busy / "model busy:") must not be
+// treated as a channel fault: the relay error processor skips suspension via
+// isCapacitySignalError so a burst of busy replies cannot park the whole pool.
+func TestIsCapacitySignalError(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name string
+		err  *model.ErrorWithStatusCode
+		want bool
+	}{
+		{
+			name: "nil error",
+			err:  nil,
+			want: false,
+		},
+		{
+			name: "deck_busy 503",
+			err: &model.ErrorWithStatusCode{
+				StatusCode: http.StatusServiceUnavailable,
+				Error: model.Error{
+					Type:    "modeldeck_error",
+					Code:    "deck_busy",
+					Message: "model busy: jina-v5-embed has 1/1 requests in flight",
+				},
+			},
+			want: true,
+		},
+		{
+			name: "model busy message without code",
+			err: &model.ErrorWithStatusCode{
+				StatusCode: http.StatusServiceUnavailable,
+				Error:      model.Error{Message: "model busy: jina-v5-embed has 1/1 requests in flight"},
+			},
+			want: true,
+		},
+		{
+			name: "ordinary 503 is not a capacity signal",
+			err: &model.ErrorWithStatusCode{
+				StatusCode: http.StatusServiceUnavailable,
+				Error:      model.Error{Message: "upstream connection failed"},
+			},
+			want: false,
+		},
+		{
+			name: "400 is not a capacity signal",
+			err: &model.ErrorWithStatusCode{
+				StatusCode: http.StatusBadRequest,
+				Error:      model.Error{Message: "invalid input"},
+			},
+			want: false,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Equal(t, tc.want, isCapacitySignalError(tc.err))
+		})
+	}
+}
